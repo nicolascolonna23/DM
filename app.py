@@ -1,6 +1,6 @@
 # ═══════════════════════════════════════════════════════════════════════════════
 #  EXPRESO DIEMAR — Dashboard de Monitoreo de Flota v4
-#  IER v8: consumo real vs. esperado (modelo, mes, carga, ruta) + conducta del chofer
+#  IER v9: todo desde la planilla de conducción (score, ralentí, anticipación, suavidad, motor)
 # ═══════════════════════════════════════════════════════════════════════════════
 import pandas as pd
 import streamlit as st
@@ -107,9 +107,6 @@ MANEJO_SHEETS   = [
 ARREGLOS_SHEET_ID = "1u7cckay0IJ60bfoKk2OZo-TjCvTbH9O1wKxNFdSKDCQ"
 ARREGLOS_GID      = "33208473"
 # ── GASTO COMBUSTIBLE ACTUAL (misma planilla, otra hoja) ──────────────────
-GASTO_COMB_SHEET_ID = "1u7cckay0IJ60bfoKk2OZo-TjCvTbH9O1wKxNFdSKDCQ"
-GASTO_COMB_GID      = "1071419143"
-GASTO_COMB_TIPO     = "X10"   # filtro columna F (c tipo)
 DARK_CSS = """
 <style>
 /* Tema oscuro base en .streamlit/config.toml; acá solo ajustes finos.
@@ -591,75 +588,138 @@ def cargar_viajes_ier(tractores_validos=None):
     except Exception as e:
         diag['err'] = str(e)[:160]
         return vacio, diag
-@st.cache_data(ttl=3600)
-def obtener_precio_gasoil():
-    return 2300.0, "valor base manual"
+def _sin_acentos(s):
+    import unicodedata
+    s = unicodedata.normalize('NFKD', str(s))
+    return ''.join(ch for ch in s if not unicodedata.combining(ch)).upper().strip()
+# Letras de las notas IVECO (Stralis): A = mejor, E = peor → nota de 0 a 10
+NOTA_LETRA = {'A': 10.0, 'B': 7.5, 'C': 5.0, 'D': 2.5, 'E': 0.0}
+# Ralentí en % → nota de 0 a 10: 10 % o menos = 10 · 25 % = 5 · 40 % o más = 0
+RALENTI_PCT_NOTA_10 = 10.0
+RALENTI_PCT_NOTA_0  = 40.0
+def _num_texto(serie):
+    """Números escritos con coma o punto decimal ('29,54' · '93366.29' · '09.07'). '-' o vacío = sin dato."""
+    s = serie.astype(str).str.strip().str.replace('\xa0', '', regex=False).str.replace(' ', '', regex=False)
+    ambos = s.str.contains(',', regex=False) & s.str.contains('.', regex=False)
+    s = s.where(~ambos, s.str.replace('.', '', regex=False)).str.replace(',', '.', regex=False)
+    s = s.str.replace(r'[^\d.\-]', '', regex=True)
+    return pd.to_numeric(s.where(~s.isin(['', '-', '.'])), errors='coerce')
+def _nota_letra(serie):
+    return serie.astype(str).str.strip().str.upper().str[:1].map(NOTA_LETRA)
+def _nota_ralenti_pct(pct):
+    return ((RALENTI_PCT_NOTA_0 - pct) / (RALENTI_PCT_NOTA_0 - RALENTI_PCT_NOTA_10) * 10).clip(0, 10)
+def _parse_mes(serie):
+    s = serie.astype(str).str.strip()
+    f = pd.to_datetime(s, format='%Y-%m', errors='coerce')
+    f = f.fillna(pd.to_datetime(s, errors='coerce', dayfirst=True))
+    return f.dt.to_period('M')
 @st.cache_data(ttl=600)
 def cargar_datos_manejo():
-    dfs = []
-    diag = []
+    """Lee las 3 hojas de la planilla de conducción y arma, por patente y mes,
+    5 notas de 0 a 10 (más alto = mejor):
+      · GENERAL      → SCORE GENERAL de la hoja
+      · RALENTI      → Stralis: letra RALENTI_NOTA · S-Way y Scania: % de ralentí
+      · ANTICIPACION → Stralis: INERCIA_NOTA · S-Way: Inercia [index] · Scania: anticipación (%)
+      · SUAVIDAD     → Stralis: BRUSCOS_NOTA · S-Way: Aceleración y Deceleración [index] · Scania: uso de los frenos (%)
+      · MOTOR        → Stralis: RPM y ACELERADOR · S-Way: Uso del motor [index] · Scania: selección de marcha y conducción en pendientes (%)
+    """
+    dfs, diag = [], []
     for sheet in MANEJO_SHEETS:
-        url = f"https://docs.google.com/spreadsheets/d/{MANEJO_SHEET_ID}/gviz/tq?tqx=out:csv&gid={sheet['gid']}"
-        try:
-            r = requests.get(url, timeout=15)
-            status = r.status_code
-            if status != 200:
-                diag.append({'modelo': sheet['modelo'], 'gid': sheet['gid'], 'status': status, 'rows': 0, 'col_score': '—', 'err': f'HTTP {status}'})
-                continue
-            df = pd.read_csv(url, header=0)
-            df.columns = [str(c).strip() for c in df.columns]
-            def find_col(keywords):
-                for c in df.columns:
-                    cu = c.upper()
-                    if all(k.upper() in cu for k in keywords):
-                        return c
-                return None
-            col_mes   = find_col(['MES']) or df.columns[0]
-            col_dom = find_col(['DOMINIO']) or find_col(['MATRÍCULA']) or find_col(['MATRICULA']) or find_col(['PATENTE']) or find_col(['VEHICULO']) or find_col(['VEHÍCULO']) or find_col(['UNIDAD']) or find_col(['MOVIL']) or find_col(['MÓVIL'])
-            col_score = find_col(['SCORE GENERAL']) or find_col(['SCORE_GENERAL']) or find_col(['SCOREGENERAL'])
-            if col_dom is None or col_score is None:
-                diag.append({'modelo': sheet['modelo'], 'gid': sheet['gid'], 'status': status,
-                             'rows': len(df), 'col_score': col_score or '—',
-                             'err': f'Falta DOMINIO o SCORE GENERAL. Cols: {list(df.columns)[:10]}'})
-                continue
-            # Parsear MES hoja por hoja (evita que pandas infiera un único formato
-            # de fecha al concatenar hojas con formatos distintos, p.ej. "2026-04"
-            # en Stralis/S-Way vs "1/04/2026" en Scania — eso descartaba Scania entero).
-            _mes_parsed = pd.to_datetime(df[col_mes], errors='coerce', dayfirst=True)
-            if _mes_parsed.notna().sum() < len(df):
-                _mes_parsed2 = pd.to_datetime(df[col_mes], errors='coerce', dayfirst=False)
-                _mes_parsed = _mes_parsed.fillna(_mes_parsed2)
-            _dom_norm     = df[col_dom].apply(normalizar_patente)
-            _score_parsed = pd.to_numeric(
-                df[col_score].astype(str).str.replace(',', '.').str.replace(r'[^\d.\-]', '', regex=True),
-                errors='coerce')
-            tmp = pd.DataFrame({
-                'MES': _mes_parsed,
-                'DOMINIO': df[col_dom],
-                'SCORE_CONDUCCION': _score_parsed,
-            })
-            diag.append({'modelo': sheet['modelo'], 'gid': sheet['gid'], 'status': status,
-                         'rows': len(df), 'col_score': col_score, 'err': 'OK',
-                         'dominio_raw_sample': [repr(v) for v in df[col_dom].head(10).tolist()],
-                         'dominio_raw_lens': [len(str(v)) for v in df[col_dom].head(10).tolist()],
-                         'mes_ok': int(_mes_parsed.notna().sum()),
-                         'dom_ok': int((_dom_norm.str.len() > 2).sum()),
-                         'score_ok': int(_score_parsed.notna().sum()),
-                         'n_total': len(df),
-                         'mes_raw_sample': [repr(v) for v in df[col_mes].head(10).tolist()],
-                         'score_raw_sample': [repr(v) for v in df[col_score].head(10).tolist()]})
-            dfs.append(tmp)
-        except Exception as e:
-            diag.append({'modelo': sheet['modelo'], 'gid': sheet['gid'], 'status': '?', 'rows': 0, 'col_score': '—', 'err': str(e)[:120]})
-            continue
+        d = {'modelo': sheet['modelo'], 'gid': sheet['gid'], 'status': '?', 'rows': 0, 'cols_usadas': {}, 'err': ''}
+        df = None
+        for url in (f"https://docs.google.com/spreadsheets/d/{MANEJO_SHEET_ID}/export?format=csv&gid={sheet['gid']}",
+                    f"https://docs.google.com/spreadsheets/d/{MANEJO_SHEET_ID}/gviz/tq?tqx=out:csv&gid={sheet['gid']}"):
+            try:
+                r = requests.get(url, timeout=20)
+                d['status'] = r.status_code
+                if r.status_code == 200 and not r.text.lstrip().lower().startswith('<!doctype'):
+                    df = pd.read_csv(io.StringIO(r.text), dtype=str)
+                    break
+                d['err'] = f'HTTP {r.status_code}'
+            except Exception as e:
+                d['err'] = str(e)[:120]
+        if df is None or df.empty:
+            diag.append(d); continue
+        df = df.dropna(how='all')
+        d['rows'] = len(df)
+        cols = {c: _sin_acentos(c) for c in df.columns}
+        def col(*claves, empieza=None):
+            for c, u in cols.items():
+                if empieza and not u.startswith(empieza):
+                    continue
+                if all(k in u for k in claves):
+                    return c
+            return None
+        c_mes = next((c for c, u in cols.items() if u in ('MES', 'FECHA', 'PERIODO')), df.columns[0])
+        c_dom = col('DOMINIO') or col('MATRICULA') or col('PATENTE')
+        c_score = col('SCORE GENERAL') or col('SCORE_GENERAL')
+        if c_dom is None:
+            d['err'] = f'Falta la columna de patente. Columnas: {list(df.columns)[:12]}'
+            diag.append(d); continue
+        out = pd.DataFrame({'MES': _parse_mes(df[c_mes]),
+                            'DOMINIO': df[c_dom].apply(normalizar_patente),
+                            'MODELO': sheet['modelo']})
+        out['SCORE_CONDUCCION'] = _num_texto(df[c_score]) if c_score else np.nan
+        out['NOTA_GENERAL'] = out['SCORE_CONDUCCION']
+        out['RALENTI_PCT'] = np.nan; out['RALENTI_LETRA'] = ''; out['KM_HOJA'] = np.nan
+        usadas = {'general': c_score}
+        def prom(*series):
+            series = [s for s in series if s is not None]
+            return pd.concat(series, axis=1).mean(axis=1) if series else np.nan
+        c_ral_letra = col('RALENTI', 'NOTA')
+        if c_ral_letra:   # ── Stralis: notas con letras
+            out['RALENTI_LETRA'] = df[c_ral_letra].astype(str).str.strip().str.upper().str[:1]
+            out['NOTA_RALENTI'] = _nota_letra(df[c_ral_letra])
+            c_in, c_br = col('INERCIA', 'NOTA'), col('BRUSCOS', 'NOTA')
+            c_rpm, c_ac = col('RPM', 'NOTA'), col('ACELERADOR', 'NOTA')
+            out['NOTA_ANTICIPACION'] = _nota_letra(df[c_in]) if c_in else np.nan
+            out['NOTA_SUAVIDAD'] = _nota_letra(df[c_br]) if c_br else np.nan
+            out['NOTA_MOTOR'] = prom(_nota_letra(df[c_rpm]) if c_rpm else None,
+                                     _nota_letra(df[c_ac]) if c_ac else None)
+            usadas.update(ralenti=c_ral_letra, anticipacion=c_in, suavidad=c_br, motor=[c_rpm, c_ac])
+        else:             # ── S-Way / Scania: porcentajes e índices de 0 a 100
+            c_ral = col('RALENTI')
+            out['RALENTI_PCT'] = _num_texto(df[c_ral]) if c_ral else np.nan
+            out['NOTA_RALENTI'] = _nota_ralenti_pct(out['RALENTI_PCT'])
+            def idx(c):
+                return (_num_texto(df[c]) / 10).clip(0, 10) if c else None
+            if col('DRIVER SUPPORT'):   # Scania
+                c_an = col('ANTICIPACION'); c_fr = col('USO DE LOS FRENOS')
+                c_mar = col('SELECCION DE MARCHA'); c_pen = col('PENDIENTES')
+                out['NOTA_ANTICIPACION'] = idx(c_an) if c_an else np.nan
+                out['NOTA_SUAVIDAD'] = idx(c_fr) if c_fr else np.nan
+                out['NOTA_MOTOR'] = prom(idx(c_mar), idx(c_pen))
+                usadas.update(ralenti=c_ral, anticipacion=c_an, suavidad=c_fr, motor=[c_mar, c_pen])
+            else:                       # S-Way
+                c_in = col('INERCIA', 'INDEX', empieza='INERCIA')
+                c_ac = col('INDEX', empieza='ACELERACION'); c_de = col('INDEX', empieza='DECELERACION')
+                c_mo = col('USO DEL MOTOR')
+                out['NOTA_ANTICIPACION'] = idx(c_in) if c_in else np.nan
+                out['NOTA_SUAVIDAD'] = prom(idx(c_ac), idx(c_de))
+                out['NOTA_MOTOR'] = idx(c_mo) if c_mo else np.nan
+                usadas.update(ralenti=c_ral, anticipacion=c_in, suavidad=[c_ac, c_de], motor=c_mo)
+            c_km = col('DISTANCIA')
+            if c_km:
+                out['KM_HOJA'] = _num_texto(df[c_km])
+        out = out[out['MES'].notna() & (out['DOMINIO'].str.len() > 2)]
+        d.update(err='OK', cols_usadas=usadas, filas_ok=len(out),
+                 patentes=int(out['DOMINIO'].nunique()),
+                 meses=f"{out['MES'].min()} → {out['MES'].max()}" if len(out) else '—')
+        diag.append(d)
+        dfs.append(out)
+    cols_out = ['DOMINIO', 'MES', 'MODELO', 'SCORE_CONDUCCION', 'NOTA_GENERAL', 'NOTA_RALENTI',
+                'NOTA_ANTICIPACION', 'NOTA_SUAVIDAD', 'NOTA_MOTOR', 'RALENTI_PCT', 'RALENTI_LETRA', 'KM_HOJA']
     if not dfs:
-        return pd.DataFrame(columns=['DOMINIO', 'MES', 'SCORE_CONDUCCION']), diag
+        return pd.DataFrame(columns=cols_out), diag
     out = pd.concat(dfs, ignore_index=True)
-    out['DOMINIO'] = out['DOMINIO'].apply(normalizar_patente)
-    out['MES']     = pd.to_datetime(out['MES'], errors='coerce', dayfirst=True)
-    out['SCORE_CONDUCCION'] = pd.to_numeric(out['SCORE_CONDUCCION'], errors='coerce')
-    out = out[out['MES'].notna() & (out['DOMINIO'].str.len() > 2) & out['SCORE_CONDUCCION'].notna()]
-    return out[['DOMINIO', 'MES', 'SCORE_CONDUCCION']].reset_index(drop=True), diag
+    for c in cols_out:
+        if c not in out.columns:
+            out[c] = np.nan
+    # Una fila por patente y mes (si hubiera repetidas, promedio)
+    num = [c for c in cols_out if c not in ('DOMINIO', 'MES', 'MODELO', 'RALENTI_LETRA')]
+    out = (out.groupby(['DOMINIO', 'MES'], as_index=False)
+              .agg({**{c: 'mean' for c in num}, 'MODELO': 'first', 'RALENTI_LETRA': 'first'}))
+    return out[cols_out].reset_index(drop=True), diag
 def cargar_arreglos():
     from io import StringIO
     diag = {'status': '?', 'rows': 0, 'cols': [], 'col_dom': None,
@@ -707,307 +767,105 @@ def cargar_arreglos():
     except Exception as e:
         diag['err'] = str(e)[:160]
         return pd.DataFrame(), diag
-@st.cache_data(ttl=600)
-def cargar_gasto_combustible():
-    from io import StringIO
-    diag = {'status':'?', 'rows':0, 'cols':[], 'mes':None, 'n_mes':0, 'tipo_filter':GASTO_COMB_TIPO, 'err':''}
-    try:
-        url = f"https://docs.google.com/spreadsheets/d/{GASTO_COMB_SHEET_ID}/gviz/tq?tqx=out:csv&gid={GASTO_COMB_GID}"
-        r = requests.get(url, timeout=20)
-        diag['status'] = r.status_code
-        if r.status_code != 200:
-            diag['err'] = f'HTTP {r.status_code}'
-            return np.nan, None, 0, diag
-        df = pd.read_csv(StringIO(r.text), header=0)
-        diag['cols'] = list(df.columns)
-        diag['rows'] = len(df)
-        if df.shape[1] < 9:
-            diag['err'] = f'La hoja tiene solo {df.shape[1]} columnas (se esperan al menos 9 hasta I).'
-            return np.nan, None, 0, diag
-        col_fecha = df.iloc[:, 0]
-        col_tipo  = df.iloc[:, 5]
-        col_monto = df.iloc[:, 8]
-        def parse_monto(s):
-            s = str(s).strip()
-            if not s or s.lower() == 'nan': return np.nan
-            import re
-            s = re.sub(r'[^\d,.\-]', '', s)
-            if ',' in s and '.' in s: s = s.replace('.', '').replace(',', '.')
-            elif ',' in s:            s = s.replace(',', '.')
-            return pd.to_numeric(s, errors='coerce')
-        sub = pd.DataFrame({
-            'FECHA': pd.to_datetime(col_fecha, errors='coerce', dayfirst=True),
-            'TIPO' : col_tipo.astype(str).str.strip().str.upper(),
-            'MONTO': col_monto.apply(parse_monto),
-        })
-        sub = sub[(sub['TIPO']==GASTO_COMB_TIPO.upper()) & sub['FECHA'].notna() & sub['MONTO'].notna() & (sub['MONTO']>0)]
-        hoy = pd.Timestamp.now().normalize()
-        sub = sub[sub['FECHA'] <= hoy]
-        if sub.empty:
-            diag['err'] = f'Sin filas tipo "{GASTO_COMB_TIPO}" con fecha (≤ hoy) y monto válidos.'
-            return np.nan, None, 0, diag
-        sub['MES'] = sub['FECHA'].dt.to_period('M')
-        mes_max = sub['MES'].max()
-        sub_mes = sub[sub['MES']==mes_max]
-        gasto_prom = float(sub_mes['MONTO'].mean())
-        diag['mes'] = str(mes_max); diag['n_mes'] = int(len(sub_mes)); diag['err'] = 'OK'
-        return gasto_prom, str(mes_max), int(len(sub_mes)), diag
-    except Exception as e:
-        diag['err'] = str(e)[:160]
-        return np.nan, None, 0, diag
+# Modelo de cada patente: sale de la hoja de conducción en la que figura
+# (STRALIS_RAW / SWAY_RAW / SCANIA_RAW). Si no figura, se usan las listas fijas.
+MODELO_HOJA = {}
 def asignar_modelo(dominio):
     d = normalizar_patente(dominio)
+    if d in MODELO_HOJA:     return MODELO_HOJA[d]
     if d in SWAY_PATENTES:   return 'S-Way'
     if d in SCANIA_PATENTES: return 'Scania'
     return 'Stralis'
-def calcular_score_zscore(series, higher_is_better=True, k=0.4, min_sigma_pct=0.05):
-    series = pd.to_numeric(series, errors='coerce')
-    if series.dropna().count() <= 1:
-        return pd.Series(1.0, index=series.index)
-    mu    = series.mean()
-    sigma = series.std(ddof=0)
-    if sigma < 1e-9 and abs(mu) < 1e-9:
-        return pd.Series(1.0, index=series.index)
-    sigma_floor = min_sigma_pct * abs(mu) if abs(mu) > 1e-9 else 0.0
-    sigma_eff   = max(sigma, sigma_floor)
-    if sigma_eff < 1e-9:
-        return pd.Series(1.0, index=series.index)
-    z = (series - mu) / sigma_eff
-    if not higher_is_better:
-        z = -z
-    scores = 1.0 + 1.5 * np.tanh(k * z)
-    return scores.clip(0.4, 2.5).fillna(1.0)
-# ── IER v8: consumo real vs. consumo esperado ──────────────────────────────────
-# El chofer se evalúa solo por lo que controla. El consumo se compara contra lo
-# que "debería" gastar ese camión dado lo que no controla: modelo, mes (viento,
-# temperatura), peso promedio por viaje y rutas recorridas.
-IER_PESOS = {'CONSUMO': 0.40, 'MANEJO': 0.25, 'RALENTI': 0.20, 'VEL': 0.15}
-IER_KM_CONFIANZA = 3000            # con pocos km el desvío se acerca a 0 (IER≈100)
-IER_TOPE_CARGA = 0.10              # el ajuste por peso mueve el esperado como máx ±10 %
-IER_TOPE_RUTA = 0.08               # el ajuste por ruta mueve el esperado como máx ±8 %
-IER_PENDIENTE_CARGA_DEF = 0.012    # +1,2 % de consumo por tonelada extra por viaje
-IER_PENDIENTE_CARGA_RANGO = (0.003, 0.020)
-IER_L100_PLAUSIBLE = (10.0, 80.0)  # meses con L/100km fuera de rango no se evalúan
-def _pendiente_theil_sen(x, y, max_n=400):
-    """Pendiente robusta (mediana de pendientes entre pares): un dato errado no la arrastra."""
-    x = np.asarray(x, dtype=float); y = np.asarray(y, dtype=float)
-    if len(x) > max_n:
-        sel = np.random.default_rng(0).choice(len(x), max_n, replace=False)
-        x, y = x[sel], y[sel]
-    i, j = np.triu_indices(len(x), 1)
-    dx = x[j] - x[i]
-    ok = np.abs(dx) > 0.5
-    if ok.sum() < 10:
-        return np.nan
-    return float(np.median((y[j] - y[i])[ok] / dx[ok]))
-def calcular_ier(df, df_vel=None, df_viajes=None, df_manejo=None):
-    if 'DOMINIO' not in df.columns or df.empty:
+# ── IER v9: todo desde la planilla de conducción ───────────────────────────────
+# Cada camión se compara con el promedio de SU modelo (Stralis, S-Way, Scania),
+# porque cada marca mide distinto. Las notas van de 0 a 10 (más alto = mejor).
+# IER = 100 + Σ peso × (nota del camión − nota promedio del modelo) × puntos por nota.
+# Los km (de la telemetría) solo sirven para ponderar los meses y para no sacar
+# conclusiones con pocos km.
+IER_COMPONENTES = [   # (clave, nombre, peso)
+    ('GENERAL',      'Score general',          0.30),
+    ('RALENTI',      'Ralentí',                0.30),
+    ('ANTICIPACION', 'Anticipación / inercia', 0.15),
+    ('SUAVIDAD',     'Suavidad (acelerar y frenar)', 0.15),
+    ('MOTOR',        'Uso del motor / marchas', 0.10),
+]
+IER_PESOS = {k: w for k, _, w in IER_COMPONENTES}
+IER_NOMBRES = {k: n for k, n, _ in IER_COMPONENTES}
+IER_PUNTOS_POR_NOTA = 10       # 1 punto de nota (sobre 10) por encima del promedio = +10 de IER
+IER_KM_CONFIANZA = 3000        # con pocos km el IER se acerca a 100
+IER_RANGO = (40.0, 160.0)
+def calcular_ier(df_manejo, df_km=None):
+    """df_manejo: salida de cargar_datos_manejo() ya filtrada al período.
+       df_km: telemetría (DOMINIO, FECHA, KM) del mismo período, para los km."""
+    if df_manejo is None or df_manejo.empty:
         return pd.DataFrame()
-    df_c = df[df['L100KM'] > 0].copy()
-    if df_c.empty:
+    m = df_manejo.copy()
+    notas = ['NOTA_' + k for k in IER_PESOS]
+    m = m[m[notas].notna().any(axis=1)].copy()
+    if m.empty:
         return pd.DataFrame()
-    if 'MES_PERIODO' not in df_c.columns:
-        df_c['MES_PERIODO'] = df_c['FECHA'].dt.to_period('M') if 'FECHA' in df_c.columns else pd.NaT
-    agg_dict = {'KM': ('KM','sum'), 'LITROS': ('LITROS','sum'), 'MESES': ('MES_PERIODO','nunique')}
-    agg = df_c.groupby('DOMINIO').agg(**agg_dict).reset_index()
-    agg['MODELO'] = agg['DOMINIO'].apply(asignar_modelo)
-    # ── 1. Tabla patente × mes ────────────────────────────────────────────────
-    mes = (df_c.groupby(['DOMINIO','MES_PERIODO'], dropna=False)
-               .agg(KM=('KM','sum'), LITROS=('LITROS','sum'), L100_MEAN=('L100KM','mean'))
-               .reset_index())
-    mes['L100'] = np.where((mes['KM'] > 0) & (mes['LITROS'] > 0),
-                           mes['LITROS'] / mes['KM'].where(mes['KM'] > 0) * 100, mes['L100_MEAN'])
-    mes['MODELO'] = mes['DOMINIO'].apply(asignar_modelo)
-    mes = mes[mes['L100'].between(*IER_L100_PLAUSIBLE)].copy()
-    # ── 2. Peso promedio por viaje (solo pesos plausibles) ───────────────────
-    mes['TON_VIAJE'] = np.nan; mes['N_VIAJES'] = 0
-    vj = pd.DataFrame()
-    if df_viajes is not None and not df_viajes.empty and 'MES' in df_viajes.columns:
-        vj = df_viajes[df_viajes['MES'].isin(set(mes['MES_PERIODO'].dropna()))].rename(columns={'MES':'MES_PERIODO'})
-        if not vj.empty:
-            vt = (vj.groupby(['DOMINIO','MES_PERIODO'])
-                    .agg(TON_VIAJE=('PESO_TON','mean'), N_VIAJES=('PESO_TON','size'),
-                         N_PESO=('PESO_TON','count'))
-                    .reset_index())
-            mes = mes.drop(columns=['TON_VIAJE','N_VIAJES']).merge(vt, on=['DOMINIO','MES_PERIODO'], how='left')
-            mes['N_VIAJES'] = mes['N_VIAJES'].fillna(0).astype(int)
-    if 'N_PESO' not in mes.columns:
-        mes['N_PESO'] = 0
-    mes['N_PESO'] = mes['N_PESO'].fillna(0)
-    # ── 3. Consumo base: mediana del mismo modelo en el mismo mes ─────────────
-    #    (el viento, la temperatura y la época del año afectan a todos por igual)
-    grp = ['MODELO','MES_PERIODO']
-    mes['BASE'] = mes.groupby(grp, dropna=False)['L100'].transform('median')
-    ton_ref = mes.groupby(grp, dropna=False)['TON_VIAJE'].transform('median')
-    mes['TON_REF'] = ton_ref.fillna(mes.groupby('MODELO')['TON_VIAJE'].transform('median'))
-    # Sin peso válido → se asume el peso típico del grupo (ni premio ni castigo).
-    dx = (mes['TON_VIAJE'].fillna(mes['TON_REF']) - mes['TON_REF']).fillna(0)
-    m_ok = mes['TON_VIAJE'].notna() & mes['TON_REF'].notna() & (mes['BASE'] > 0)
-    pend = (_pendiente_theil_sen(dx[m_ok], mes.loc[m_ok,'L100'] / mes.loc[m_ok,'BASE'] - 1)
-            if m_ok.sum() >= 15 else np.nan)
-    pend_fuente = 'estimada con datos de la flota' if np.isfinite(pend) else 'valor de referencia'
-    pend = float(np.clip(pend if np.isfinite(pend) else IER_PENDIENTE_CARGA_DEF, *IER_PENDIENTE_CARGA_RANGO))
-    mes['F_CARGA'] = 1 + (pend * dx).clip(-IER_TOPE_CARGA, IER_TOPE_CARGA)
-    # ── 4. Ajuste por ruta (origen → destino) ────────────────────────────────
-    mes['F_RUTA'] = 1.0; mes['RUTA_PRINCIPAL'] = ''
-    n_rutas_aj = 0
-    tiene_rutas = (not vj.empty and 'RUTA' in vj.columns and (vj['RUTA'] != '').any())
-    if tiene_rutas:
-        vr = (vj[vj['RUTA'] != ''].groupby(['DOMINIO','MES_PERIODO','RUTA']).size()
-                .rename('N').reset_index())
-        res = mes[['DOMINIO','MES_PERIODO']].assign(RES=mes['L100'] / (mes['BASE'] * mes['F_CARGA']) - 1)
-        vr = vr.merge(res, on=['DOMINIO','MES_PERIODO'], how='inner')
-        if not vr.empty:
-            vr['RN'] = vr['RES'] * vr['N']
-            st_r = vr.groupby('RUTA').agg(RN=('RN','sum'), N=('N','sum'),
-                                          N_UM=('DOMINIO','size'), N_DOM=('DOMINIO','nunique'))
-            # Efecto de la ruta: cuánto más (o menos) gastan, en promedio, los camiones
-            # que la hacen. Solo se usa si la recorrieron al menos 2 camiones distintos
-            # (si no, se confundiría la ruta con el chofer) y se suaviza si hay pocos datos.
-            st_r['EF'] = (st_r['RN'] / st_r['N']) * st_r['N_UM'] / (st_r['N_UM'] + 3)
-            st_r.loc[st_r['N_DOM'] < 2, 'EF'] = 0.0
-            st_r['EF'] = st_r['EF'].clip(-IER_TOPE_RUTA, IER_TOPE_RUTA)
-            n_rutas_aj = int((st_r['EF'] != 0).sum())
-            vr = vr.merge(st_r[['EF']], left_on='RUTA', right_index=True, how='left')
-            vr['EN'] = vr['EF'] * vr['N']
-            fr = vr.groupby(['DOMINIO','MES_PERIODO']).agg(EN=('EN','sum'), NT=('N','sum')).reset_index()
-            fr['F_RUTA_N'] = (1 + fr['EN'] / fr['NT']).clip(1 - IER_TOPE_RUTA, 1 + IER_TOPE_RUTA)
-            princ = (vr.sort_values('N').drop_duplicates(['DOMINIO','MES_PERIODO'], keep='last')
-                       [['DOMINIO','MES_PERIODO','RUTA']])
-            mes = (mes.merge(fr[['DOMINIO','MES_PERIODO','F_RUTA_N']], on=['DOMINIO','MES_PERIODO'], how='left')
-                      .merge(princ, on=['DOMINIO','MES_PERIODO'], how='left'))
-            mes['F_RUTA'] = mes['F_RUTA_N'].fillna(1.0)
-            mes['RUTA_PRINCIPAL'] = mes['RUTA'].fillna('')
-    # ── 5. Consumo esperado y desvío ─────────────────────────────────────────
-    mes['L100_ESP'] = mes['BASE'] * mes['F_CARGA'] * mes['F_RUTA']
-    mes = mes[mes['L100_ESP'] > 0].copy()
-    mes['DESVIO'] = mes['L100'] / mes['L100_ESP'] - 1
-    mes['W'] = mes['KM'].clip(lower=1)
-    for c in ['L100','L100_ESP','DESVIO','F_CARGA','F_RUTA']:
-        mes['W_' + c] = mes['W'] * mes[c]
-    mes['W_TON'] = (mes['TON_VIAJE'] * mes['N_PESO']).fillna(0)
-    def _ruta_top(s):
-        s = s[s != '']
-        return s.value_counts().index[0] if len(s) else ''
-    per = mes.groupby('DOMINIO').agg(
-        W=('W','sum'), W_L100=('W_L100','sum'), W_L100_ESP=('W_L100_ESP','sum'),
-        W_DESVIO=('W_DESVIO','sum'), W_F_CARGA=('W_F_CARGA','sum'), W_F_RUTA=('W_F_RUTA','sum'),
-        W_TON=('W_TON','sum'), N_PESO=('N_PESO','sum'), N_VIAJES=('N_VIAJES','sum'),
-        KM_EVAL=('KM','sum'), RUTA_PRINCIPAL=('RUTA_PRINCIPAL', _ruta_top)).reset_index()
-    per['L100KM']       = per['W_L100'] / per['W']
-    per['L100KM_ESP']   = per['W_L100_ESP'] / per['W']
-    per['DESVIO_PCT']   = per['W_DESVIO'] / per['W'] * 100
-    per['AJ_CARGA_PCT'] = (per['W_F_CARGA'] / per['W'] - 1) * 100
-    per['AJ_RUTA_PCT']  = (per['W_F_RUTA'] / per['W'] - 1) * 100
-    per['TON_VIAJE']    = np.where(per['N_PESO'] > 0, per['W_TON'] / per['N_PESO'].where(per['N_PESO'] > 0), np.nan)
-    # Pocos km → el desvío se "encoge" hacia 0 para que un mes corto no defina el ranking.
-    per['DESVIO_AJ']    = per['DESVIO_PCT'] / 100 * per['KM_EVAL'] / (per['KM_EVAL'] + IER_KM_CONFIANZA)
-    agg = agg.merge(per[['DOMINIO','L100KM','L100KM_ESP','DESVIO_PCT','DESVIO_AJ','AJ_CARGA_PCT',
-                         'AJ_RUTA_PCT','TON_VIAJE','N_VIAJES','RUTA_PRINCIPAL']], on='DOMINIO', how='left')
-    agg['TIENE_CONSUMO'] = agg['DESVIO_AJ'].notna()
-    agg['L100KM'] = agg['L100KM'].fillna(
-        (agg['LITROS'] / agg['KM'].where(agg['KM'] > 0) * 100)).fillna(0)
-    agg['N_VIAJES'] = agg['N_VIAJES'].fillna(0).astype(int)
-    agg['RUTA_PRINCIPAL'] = agg['RUTA_PRINCIPAL'].fillna('')
-    # ── 6. Ralentí (% de litros en ralentí) ──────────────────────────────────
-    if 'RALENTI' in df_c.columns and 'RALENTI_PCT' in df_c.columns:
-        ral = df_c.groupby('DOMINIO').agg(
-            _RAL=('RALENTI', 'sum'), _LTS=('LITROS', 'sum'),
-            _RAL_PCT_MEAN=('RALENTI_PCT', 'mean')).reset_index()
-        ral['RALENTI_PCT'] = np.where(
-            ral['_LTS'] > 0, ral['_RAL'] / ral['_LTS'] * 100, ral['_RAL_PCT_MEAN']
-        ).clip(0, 100).round(2)
-        agg = agg.merge(ral[['DOMINIO', 'RALENTI_PCT']], on='DOMINIO', how='left')
-    else:
-        agg['RALENTI_PCT'] = 0.0
-    agg['RALENTI_PCT'] = agg['RALENTI_PCT'].fillna(0.0)
-    agg['TIENE_RALENTI'] = agg['RALENTI_PCT'] > 0
-    # ── 7. Velocidad ─────────────────────────────────────────────────────────
-    if df_vel is not None and not df_vel.empty and 'DOMINIO' in df_vel.columns:
-        vel_counts = df_vel.groupby('DOMINIO').agg(
-            EXCESOS=('DOMINIO','count'),
-            VEL_MAX=('VELOCIDAD','max'),
-            SEVERIDAD=('EXCESO_KMH','sum')
-        ).reset_index()
-        agg = agg.merge(vel_counts, on='DOMINIO', how='left')
-        agg['EXCESOS']   = agg['EXCESOS'].fillna(0).astype(int)
-        agg['VEL_MAX']   = agg['VEL_MAX'].fillna(0)
-        agg['SEVERIDAD'] = agg['SEVERIDAD'].fillna(0)
-    else:
-        agg['EXCESOS'] = 0; agg['VEL_MAX'] = 0; agg['SEVERIDAD'] = 0.0
-    # ── 8. Score de conducción ───────────────────────────────────────────────
-    if df_manejo is not None and not df_manejo.empty and 'SCORE_CONDUCCION' in df_manejo.columns:
-        manejo_agg = df_manejo.groupby('DOMINIO')['SCORE_CONDUCCION'].mean().reset_index()
-        agg = agg.merge(manejo_agg, on='DOMINIO', how='left')
-    else:
-        agg['SCORE_CONDUCCION'] = np.nan
-    agg['TIENE_MANEJO'] = agg['SCORE_CONDUCCION'].notna()
-    def _safe_mean(x):
-        v = x.dropna(); return v.mean() if len(v) > 0 else np.nan
-    modelo_avgs = agg.groupby('MODELO').agg(
-        L100KM_MOD=('L100KM','mean'), KM_MOD=('KM','mean'),
-        EXCESOS_MOD=('EXCESOS','mean'),
-        SEVERIDAD_MOD=('SEVERIDAD','mean'),
-        RALENTI_MOD=('RALENTI_PCT', lambda x: _safe_mean(x.where(x > 0))),
-        SCORE_MANEJO_MOD=('SCORE_CONDUCCION',_safe_mean)).reset_index()
-    agg = agg.merge(modelo_avgs, on='MODELO', how='left')
-    # ── 9. Scores (z-score + tanh, siempre dentro del mismo modelo) ──────────
-    for col in ['SCORE_CONSUMO','SCORE_MANEJO','SCORE_RALENTI','SCORE_VEL']:
-        agg[col] = 1.0
-    for modelo in agg['MODELO'].unique():
-        idx = agg.index[agg['MODELO'] == modelo]
-        cons_idx = idx[agg.loc[idx,'TIENE_CONSUMO'].values]
-        if len(cons_idx) > 1:
-            agg.loc[cons_idx,'SCORE_CONSUMO'] = calcular_score_zscore(
-                1 + agg.loc[cons_idx,'DESVIO_AJ'], higher_is_better=False, k=0.4, min_sigma_pct=0.03).values
-        ral_idx = idx[agg.loc[idx,'TIENE_RALENTI'].values]
-        if len(ral_idx) > 1:
-            agg.loc[ral_idx,'SCORE_RALENTI'] = calcular_score_zscore(
-                agg.loc[ral_idx,'RALENTI_PCT'], higher_is_better=False, k=0.4, min_sigma_pct=0.10).values
-        sev_log = np.log1p(agg.loc[idx,'SEVERIDAD'].astype(float))
-        agg.loc[idx,'SCORE_VEL'] = calcular_score_zscore(sev_log, higher_is_better=False, k=0.4, min_sigma_pct=0.30).values
-        manejo_idx = idx[agg.loc[idx,'SCORE_CONDUCCION'].notna().values]
-        if len(manejo_idx) > 1:
-            agg.loc[manejo_idx,'SCORE_MANEJO'] = calcular_score_zscore(
-                agg.loc[manejo_idx,'SCORE_CONDUCCION'], higher_is_better=True, k=0.4, min_sigma_pct=0.05).values
-    # ── 10. IER: si falta un componente, su peso se reparte entre los otros
-    #        componentes de conducta (ralentí, velocidad, manejo), no al consumo.
-    def _ier_row(r):
-        w = dict(IER_PESOS)
-        s = {'CONSUMO': r['SCORE_CONSUMO'], 'MANEJO': r['SCORE_MANEJO'],
-             'RALENTI': r['SCORE_RALENTI'], 'VEL': r['SCORE_VEL']}
-        faltan = [k for k, ok in (('CONSUMO', r['TIENE_CONSUMO']), ('MANEJO', r['TIENE_MANEJO']),
-                                  ('RALENTI', r['TIENE_RALENTI'])) if not ok]
-        libre = sum(w[k] for k in faltan)
-        for k in faltan:
-            w[k] = 0.0
-        receptores = [k for k in ('MANEJO','RALENTI','VEL') if w[k] > 0] or [k for k in w if w[k] > 0]
-        tot = sum(w[k] for k in receptores)
-        for k in receptores:
-            w[k] += libre * w[k] / tot
-        return sum(w[k] * s[k] for k in w)
-    agg['IER'] = (agg.apply(_ier_row, axis=1) * 100).round(1).fillna(100.0)
+    # ── km por patente y mes: telemetría; si no hay, la distancia de la hoja ──
+    m['KM'] = np.nan
+    if df_km is not None and not df_km.empty and {'DOMINIO', 'FECHA', 'KM'} <= set(df_km.columns):
+        km = (df_km.assign(MES=df_km['FECHA'].dt.to_period('M'))
+                   .groupby(['DOMINIO', 'MES'])['KM'].sum().rename('KM_TEL').reset_index())
+        m = m.merge(km, on=['DOMINIO', 'MES'], how='left')
+        m['KM'] = m['KM_TEL'].where(m['KM_TEL'] > 0)
+    m['KM'] = m['KM'].fillna(m['KM_HOJA'].where(m['KM_HOJA'] > 0))
+    km_tipico = m['KM'].median()
+    m['W'] = m['KM'].fillna(km_tipico if pd.notnull(km_tipico) else 1.0).clip(lower=1)
+    # ── promedio de cada nota por patente, ponderado por km del mes ─────────
+    def _prom_pond(g, c):
+        ok = g[c].notna()
+        return np.average(g.loc[ok, c], weights=g.loc[ok, 'W']) if ok.any() else np.nan
+    filas = []
+    for dom, g in m.groupby('DOMINIO'):
+        f = {'DOMINIO': dom, 'MODELO': g['MODELO'].iloc[0],
+             'KM': float(g['KM'].sum()) if g['KM'].notna().any() else np.nan,
+             'MESES': int(g['MES'].nunique()),
+             'SCORE_CONDUCCION': _prom_pond(g, 'SCORE_CONDUCCION'),
+             'RALENTI_PCT': _prom_pond(g, 'RALENTI_PCT')}
+        for k in IER_PESOS:
+            f['NOTA_' + k] = _prom_pond(g, 'NOTA_' + k)
+        letras = g['RALENTI_LETRA'].replace('', np.nan).dropna()
+        f['RALENTI_LETRA'] = letras.mode().iloc[0] if len(letras) else ''
+        filas.append(f)
+    agg = pd.DataFrame(filas)
+    # ── comparación contra el promedio del modelo ───────────────────────────
+    for k in IER_PESOS:
+        c = 'NOTA_' + k
+        agg[c + '_MOD'] = agg.groupby('MODELO')[c].transform('mean')
+        n_mod = agg.groupby('MODELO')[c].transform('count')
+        # con un solo camión en el modelo no hay contra quién comparar
+        agg['DIF_' + k] = (agg[c] - agg[c + '_MOD']).where(n_mod >= 2)
+    agg['RALENTI_PCT_MOD'] = agg.groupby('MODELO')['RALENTI_PCT'].transform('mean')
+    agg['SCORE_MOD'] = agg.groupby('MODELO')['SCORE_CONDUCCION'].transform('mean')
+    # ── IER: si falta una nota, su peso se reparte entre las demás ──────────
+    def _ier(r):
+        disp = {k: w for k, w in IER_PESOS.items() if pd.notnull(r['DIF_' + k])}
+        tot = sum(disp.values())
+        if tot <= 0:
+            return 0.0
+        return sum(w / tot * r['DIF_' + k] for k, w in disp.items()) * IER_PUNTOS_POR_NOTA
+    agg['DESVIO_BRUTO'] = agg.apply(_ier, axis=1)
+    km_conf = agg['KM'].fillna(0)
+    agg['CONFIANZA'] = np.where(agg['KM'].notna(), km_conf / (km_conf + IER_KM_CONFIANZA), 1.0)
+    agg['IER'] = (100 + agg['DESVIO_BRUTO'] * agg['CONFIANZA']).clip(*IER_RANGO).round(1)
+    for k in IER_PESOS:   # aporte de cada componente al IER, en puntos
+        agg['PTS_' + k] = np.nan
+    for i, r in agg.iterrows():
+        disp = {k: w for k, w in IER_PESOS.items() if pd.notnull(r['DIF_' + k])}
+        tot = sum(disp.values())
+        for k, w in disp.items():
+            agg.at[i, 'PTS_' + k] = round(w / tot * r['DIF_' + k] * IER_PUNTOS_POR_NOTA * r['CONFIANZA'], 1)
+    agg['N_COMPONENTES'] = agg[['DIF_' + k for k in IER_PESOS]].notna().sum(axis=1)
     def clasif(v):
-        if   v>=105: return '🟢 Eficiente'
-        elif v>= 95: return '🟡 Normal'
-        elif v>= 85: return '🟠 Atención'
-        else:        return '🔴 Crítico'
+        if   v >= 105: return '🟢 Eficiente'
+        elif v >=  95: return '🟡 Normal'
+        elif v >=  85: return '🟠 Atención'
+        else:          return '🔴 Crítico'
     agg['CLASIFICACION'] = agg['IER'].apply(clasif)
-    for c in ['L100KM','L100KM_ESP','L100KM_MOD','DESVIO_PCT','AJ_CARGA_PCT','AJ_RUTA_PCT','TON_VIAJE']:
-        agg[c] = agg[c].round(2)
-    keep = ['DOMINIO','MODELO','IER','CLASIFICACION',
-            'L100KM','L100KM_ESP','DESVIO_PCT','L100KM_MOD','AJ_CARGA_PCT','AJ_RUTA_PCT',
-            'TON_VIAJE','N_VIAJES','RUTA_PRINCIPAL','RALENTI_PCT','RALENTI_MOD',
-            'KM','KM_MOD','LITROS','EXCESOS','SEVERIDAD','SEVERIDAD_MOD','VEL_MAX','EXCESOS_MOD',
-            'SCORE_CONDUCCION','SCORE_MANEJO_MOD','TIENE_MANEJO','TIENE_RALENTI','TIENE_CONSUMO',
-            'SCORE_CONSUMO','SCORE_MANEJO','SCORE_RALENTI','SCORE_VEL','MESES']
-    out = agg[keep].sort_values('IER', ascending=False).reset_index(drop=True)
-    out.attrs['ier_info'] = {
-        'pendiente_carga': pend, 'pendiente_fuente': pend_fuente,
-        'tiene_rutas': bool(tiene_rutas), 'rutas_ajustadas': n_rutas_aj,
-        'tiene_peso': bool(mes['TON_VIAJE'].notna().any()),
-    }
-    return out
+    return agg.sort_values('IER', ascending=False).reset_index(drop=True)
 def _num_ar(serie):
     """Números con coma o punto decimal: '420,218' · '420.218' · '1.079.539,01'."""
     s = serie.astype(str).str.strip().str.replace('\xa0', '', regex=False).str.replace(' ', '', regex=False)
@@ -1089,7 +947,6 @@ with st.spinner('Cargando telemetría, velocidades y datos de carga...'):
     df_viajes_raw   = cargar_viajes_todos()
     df_manejo_raw, manejo_diag = cargar_datos_manejo()
     df_arreglos_raw, arreglos_diag = cargar_arreglos()
-    gasto_comb_prom, gasto_comb_mes, gasto_comb_n, gasto_comb_diag = cargar_gasto_combustible()
 if df_raw.empty:
     st.warning('No se pudieron cargar datos.')
     st.stop()
@@ -1118,12 +975,10 @@ if usar_litros_estaciones:
         df_viajes_raw   = _solo_con_lts(df_viajes_raw)
         df_manejo_raw   = _solo_con_lts(df_manejo_raw)
         df_arreglos_raw = _solo_con_lts(df_arreglos_raw)
-if not (gasto_comb_prom is None or (isinstance(gasto_comb_prom, float) and np.isnan(gasto_comb_prom))):
-    precio_gasoil = float(gasto_comb_prom)
-    precio_fuente = f"X10 {gasto_comb_mes} (planilla gastos)"
-else:
-    precio_gasoil, precio_fuente = obtener_precio_gasoil()
 st.markdown(DARK_CSS, unsafe_allow_html=True)
+if not df_manejo_raw.empty:
+    MODELO_HOJA.update(df_manejo_raw.dropna(subset=['MODELO']).drop_duplicates('DOMINIO', keep='last')
+                                     .set_index('DOMINIO')['MODELO'].to_dict())
 if 'DOMINIO' in df_raw.columns:
     df_raw['MODELO'] = df_raw['DOMINIO'].apply(asignar_modelo)
 df_full = df_raw.copy()
@@ -1230,15 +1085,23 @@ if not df.empty and not df_vel_anio.empty and 'FECHA' in df_vel_anio.columns:
     df_vel_filtrado = df_vel_anio[_mask_vel].copy()
 else:
     df_vel_filtrado = df_vel_anio.copy()
-if not df_manejo_raw.empty and 'MES' in df_manejo_raw.columns and not df.empty:
-    _mes_min_p = df['FECHA'].dropna().dt.to_period('M').min()
-    _mes_max_p = df['FECHA'].dropna().dt.to_period('M').max()
-    _man_periodos = df_manejo_raw['MES'].dt.to_period('M')
-    df_manejo_filtrado = df_manejo_raw[(_man_periodos>=_mes_min_p)&(_man_periodos<=_mes_max_p)].copy()
+# ── IER: período elegido en la barra lateral, todas las patentes del modelo ──
+_ier_desde = st.session_state.get('desde_periodo') or (df['FECHA'].dropna().dt.to_period('M').min() if not df.empty else None)
+_ier_hasta = st.session_state.get('hasta_periodo') or (df['FECHA'].dropna().dt.to_period('M').max() if not df.empty else None)
+if not df_manejo_raw.empty and 'MES' in df_manejo_raw.columns and _ier_desde is not None:
+    _man_p = df_manejo_raw['MES']
+    df_manejo_filtrado = df_manejo_raw[(_man_p >= _ier_desde) & (_man_p <= _ier_hasta)].copy()
 else:
     df_manejo_filtrado = df_manejo_raw.copy()
-df_ier = calcular_ier(df, df_vel_filtrado, df_viajes=df_viajes_ier, df_manejo=df_manejo_filtrado)
-ier_info = df_ier.attrs.get('ier_info', {}) if not df_ier.empty else {}
+_km_ier = df_full
+if 'FECHA' in df_full.columns and _ier_desde is not None:
+    _p_full = df_full['FECHA'].dt.to_period('M')
+    _km_ier = df_full[(_p_full >= _ier_desde) & (_p_full <= _ier_hasta)]
+# Se calcula con todas las patentes (para comparar contra el modelo completo)
+# y después se muestran solo las del filtro de patentes, si hay uno.
+df_ier = calcular_ier(df_manejo_filtrado, _km_ier)
+if not df_ier.empty and st.session_state.get('patentes_sel'):
+    df_ier = df_ier[df_ier['DOMINIO'].isin(st.session_state['patentes_sel'])].reset_index(drop=True)
 total_excesos  = len(df_vel_filtrado) if not df_vel_filtrado.empty else 0
 vel_max_global = (df_vel_filtrado['VELOCIDAD'].max() if not df_vel_filtrado.empty and 'VELOCIDAD' in df_vel_filtrado.columns else 0)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1252,12 +1115,10 @@ if pg == "Dashboard Principal":
         <div style='font-size:1.6rem;font-weight:800;color:#f1f5f9;'>Expreso Diemar &mdash; Dashboard LAD {anio_sel}</div>
         <div style='font-size:.9rem;color:#94a3b8;margin-top:4px;'>Telemetría flota LAD &middot; Litros: {'estaciones' if usar_litros_estaciones else 'telemetría'} &middot; Año {anio_sel} &middot; Actualización automática</div>
         </div>""", unsafe_allow_html=True)
-    st.markdown(f'<div style="margin-bottom:12px;"><span class="price-badge">&#9981; Precio gasoil: <b>${precio_gasoil:,.0f}/L</b></span>&nbsp;&nbsp;<span style="font-size:.75rem;color:#94a3b8;">Fuente: {precio_fuente}</span></div>', unsafe_allow_html=True)
     st.markdown(f'<div class="sec-title">Métricas Globales — {anio_sel}</div>', unsafe_allow_html=True)
     lts_total  = df['LITROS'].sum() if 'LITROS' in df.columns else 0
     kms_total  = df['KM'].sum()     if 'KM'     in df.columns else 0
     l100_prom  = round(lts_total/kms_total*100,2) if kms_total>0 else 0
-    costo_est  = lts_total*precio_gasoil
     n_unidades = df['DOMINIO'].nunique() if 'DOMINIO' in df.columns else 0
     ralenti_pct = round(ralenti_total/lts_total*100,1) if lts_total>0 else 0
     if len(meses_df)>=2:
@@ -1273,7 +1134,8 @@ if pg == "Dashboard Principal":
     kpi(k2,'','🛣️ KM recorridos',f'{kms_total:,.0f}',f'kilómetros {anio_sel}')
     kpi(k3,delta_col,'📊 L/100km flota',f'{l100_prom:.2f}',delta_txt)
     k4,k5,k6 = st.columns(3)
-    kpi(k4,'kpi-amber','💰 Costo estimado',f'${costo_est/1e6:.1f}M',f'@ ${precio_gasoil:,.0f}/L')
+    _km_unidad = kms_total/n_unidades if n_unidades else 0
+    kpi(k4,'kpi-amber','🛣️ KM por unidad',f'{_km_unidad:,.0f}',f'promedio {anio_sel}')
     kpi(k5,'kpi-green','🚛 Unidades activas',f'{n_unidades}','dominios únicos')
     _ral_sub = (f'{ralenti_total:,.0f} L · {ralenti_delta_txt}' if ralenti_delta_txt else f'{ralenti_total:,.0f} L en ralentí')
     kpi(k6,'kpi-amber','⏱️ % Ralentí',f'{ralenti_pct:.1f}%',_ral_sub)
@@ -1629,74 +1491,37 @@ if pg == "Dashboard Principal":
         render_ranking(rcol2,'TOP 10 menos eficientes (mayor L/100km)',base.sort_values('L100KM',ascending=False).head(10),
                        lambda i:'#ef4444' if i<=3 else ('#f59e0b' if i<=6 else '#22c55e'))
     st.divider()
-    st.markdown(f'<div class="sec-title">📊 Índice de Eficiencia Relativa (IER v8) — {anio_sel}</div>', unsafe_allow_html=True)
-    tiene_vel       = total_excesos>0
-    tiene_manejo_d  = (not df_ier.empty and 'TIENE_MANEJO' in df_ier.columns and bool(df_ier['TIENE_MANEJO'].any()))
-    tiene_ral_d     = (not df_ier.empty and 'TIENE_RALENTI' in df_ier.columns and bool(df_ier['TIENE_RALENTI'].any()))
-    pond_txt = (
-        f"<b>40%</b> Consumo real vs. esperado ⛽ &nbsp;·&nbsp; "
-        f"<b>25%</b> Score conducción {'🎯' if tiene_manejo_d else '⚠️ sin datos'} &nbsp;·&nbsp; "
-        f"<b>20%</b> % Ralentí {'⏱️' if tiene_ral_d else '⚠️ sin datos'} &nbsp;·&nbsp; "
-        f"<b>15%</b> Severidad vel. {'✅' if tiene_vel else '⚠️'}"
-    )
-    _pend = ier_info.get('pendiente_carga', IER_PENDIENTE_CARGA_DEF)
-    if ier_info.get('tiene_peso'):
-        _carga_txt = (f"+{_pend*100:.1f}% de consumo esperado por cada tonelada extra por viaje ({ier_info.get('pendiente_fuente','')}), "
-                      f"tope ±{IER_TOPE_CARGA*100:.0f}%. Pesos fuera de {CARGA_MIN_TON_VIAJE:.0f}–{CARGA_MAX_TON_VIAJE:.0f} t por viaje se descartan "
-                      f"({viajes_ier_diag.get('n_descartados',0)} de {viajes_ier_diag.get('n_viajes',0)} viajes).")
-    else:
-        _carga_txt = "⚠️ sin datos de peso por viaje — no se ajusta por carga."
-    if ier_info.get('tiene_rutas'):
-        _ruta_txt = f"{ier_info.get('rutas_ajustadas',0)} rutas con ajuste (solo rutas hechas por ≥2 camiones), tope ±{IER_TOPE_RUTA*100:.0f}%."
-    else:
-        _ruta_txt = "⚠️ la planilla de cargas no trae columnas ORIGEN/DESTINO — no se ajusta por ruta."
+    st.markdown(f'<div class="sec-title">📊 Índice de Eficiencia Relativa (IER v9) — {anio_sel}</div>', unsafe_allow_html=True)
+    _pond_txt = ' &nbsp;·&nbsp; '.join(f"<b>{w*100:.0f}%</b> {IER_NOMBRES[k]}" for k, w in IER_PESOS.items())
     st.markdown(f"""<div class="ier-info-box">
-    <b>¿Qué es el IER v8?</b> Mide solo lo que controla el chofer. Cada camión se compara contra los de <b>su mismo modelo</b>.<br>
-    <b>Consumo esperado:</b> lo que debería gastar ese camión según lo que el chofer no controla:
-    mediana de L/100km de su modelo <b>en el mismo mes</b> (viento, temperatura, época) × ajuste por <b>peso promedio por viaje</b> × ajuste por <b>ruta</b>.
-    Se puntúa el desvío del consumo real contra ese esperado.<br>
-    <b>Peso:</b> {_carga_txt}<br>
-    <b>Rutas:</b> {_ruta_txt}<br>
-    <b>Pocos km:</b> con menos de ~{IER_KM_CONFIANZA:,} km el desvío se suaviza hacia 0 (IER cerca de 100).<br>
-    <b>Score conducción:</b> SCORE GENERAL del Google Sheet de manejo. <b>Ralentí:</b> % de litros en ralentí (menor = mejor).
-    <b>Velocidad:</b> severidad (km/h acumulados sobre el límite).<br>
-    <b>Ponderación:</b>&nbsp;{pond_txt}<br>
-    <b>Datos faltantes:</b> si falta un componente, su peso se reparte entre los otros componentes de conducta, no al consumo.<br>
-    <b>Escala:</b>&nbsp;🟢 Eficiente ≥105 &nbsp;·&nbsp; 🟡 Normal 95–105 &nbsp;·&nbsp; 🟠 Atención 85–95 &nbsp;·&nbsp; 🔴 Crítico &lt;85
+    <b>¿Qué es el IER v9?</b> Se calcula <b>solo con la planilla de conducción</b> (hojas STRALIS_RAW, SWAY_RAW y SCANIA_RAW).
+    Cada camión se compara contra el promedio de <b>su mismo modelo</b>, porque cada marca mide distinto.<br>
+    <b>Componentes</b> (nota de 0 a 10, más alto = mejor):&nbsp;{_pond_txt}<br>
+    <b>Escala:</b> 100 = igual al promedio de su modelo. Cada punto de nota por encima del promedio suma {IER_PUNTOS_POR_NOTA} puntos de IER.<br>
+    <b>Km:</b> salen de la telemetría y solo sirven para pesar los meses y para acercar a 100 a los camiones con pocos km (menos de ~{IER_KM_CONFIANZA:,} km).<br>
+    <b>Escala de colores:</b>&nbsp;🟢 Eficiente ≥105 &nbsp;·&nbsp; 🟡 Normal 95–105 &nbsp;·&nbsp; 🟠 Atención 85–95 &nbsp;·&nbsp; 🔴 Crítico &lt;85
     </div>""", unsafe_allow_html=True)
     with st.expander('🧮 ¿Cómo se calcula el IER? (explicado simple)'):
         st.markdown(f"""<div class="ier-method-box">
-        <b>La idea:</b> el IER mide solo lo que depende del chofer. Lo que no depende de él
-        (el camión, el viento, el peso, la ruta) se descuenta antes de comparar.<br><br>
-        <b>Paso 1 — ¿Cuánto debería gastar este camión?</b><br>
-        • Se toma lo que gastaron en promedio los camiones <b>del mismo modelo, en el mismo mes</b>.
-        Si en julio hubo mucho viento, todos gastaron más y nadie sale perjudicado.<br>
-        • Si llevó <b>más peso por viaje</b> que el resto, se le permite gastar un poco más
-        (y si llevó menos, un poco menos). Como máximo ±{IER_TOPE_CARGA*100:.0f}%.<br>
-        • Si hizo <b>rutas más pesadas</b> (subidas, ripio, ciudad), también se le permite gastar más. Como máximo ±{IER_TOPE_RUTA*100:.0f}%.<br>
-        • Un peso cargado con error (por ejemplo 280 t en un viaje) se ignora: ese viaje no cuenta para el peso.<br><br>
-        <b>Paso 2 — ¿Cuánto gastó de verdad?</b><br>
-        Se compara el consumo real contra el esperado. Ejemplo: esperado 34 L/100km, real 33 → gastó <b>3% menos</b> de lo esperado (bien).<br><br>
-        <b>Paso 3 — Se suman los hábitos del chofer</b><br>
-        • <b>40%</b> Consumo real vs. esperado (paso 2)<br>
-        • <b>25%</b> Score de conducción (aceleraciones, frenadas, uso del motor)<br>
-        • <b>20%</b> Ralentí: porcentaje del combustible gastado con el camión parado y el motor en marcha<br>
-        • <b>15%</b> Velocidad: cuánto y cuántas veces pasó el límite<br>
-        Si falta algún dato (por ejemplo, no hay score de conducción), ese porcentaje se reparte entre los otros hábitos.<br><br>
-        <b>Paso 4 — Resultado</b><br>
-        Cada camión se compara solo con los de su modelo. <b>100 = igual al promedio</b>. Más de 100 = mejor que el promedio, menos de 100 = peor.<br>
-        Si el camión hizo pocos km, su resultado se acerca a 100, porque con pocos datos no se puede afirmar que sea bueno ni malo.<br><br>
+        <b>Paso 1 — Se pasa todo a notas de 0 a 10</b> (10 = mejor).<br>
+        <table style="width:100%;font-size:.8rem;border-collapse:collapse;margin:6px 0;">
+        <tr style="color:#94a3b8;"><td><b>Componente</b></td><td><b>Stralis</b></td><td><b>S-Way</b></td><td><b>Scania</b></td></tr>
+        <tr><td>Score general ({IER_PESOS['GENERAL']*100:.0f}%)</td><td>SCORE GENERAL</td><td>SCORE GENERAL</td><td>SCORE GENERAL</td></tr>
+        <tr><td>Ralentí ({IER_PESOS['RALENTI']*100:.0f}%)</td><td>RALENTI_NOTA (letra)</td><td>Ralentí [%]</td><td>Ralentí (% del tiempo de motor)</td></tr>
+        <tr><td>Anticipación ({IER_PESOS['ANTICIPACION']*100:.0f}%)</td><td>INERCIA_NOTA</td><td>Inercia [index]</td><td>Anticipación (%)</td></tr>
+        <tr><td>Suavidad ({IER_PESOS['SUAVIDAD']*100:.0f}%)</td><td>BRUSCOS_NOTA</td><td>Aceleración y Deceleración [index]</td><td>Uso de los frenos (%)</td></tr>
+        <tr><td>Motor ({IER_PESOS['MOTOR']*100:.0f}%)</td><td>RPM_NOTA y ACELERADOR_NOTA</td><td>Uso del motor [index]</td><td>Selección de marcha y pendientes (%)</td></tr>
+        </table>
+        • Letras: A = 10 · B = 7,5 · C = 5 · D = 2,5 · E = 0.<br>
+        • Índices y porcentajes de 0 a 100 (más alto = mejor): se dividen por 10.<br>
+        • Ralentí en %: {RALENTI_PCT_NOTA_10:.0f}% o menos = 10 · 25% = 5 · {RALENTI_PCT_NOTA_0:.0f}% o más = 0.<br><br>
+        <b>Paso 2 — Promedio del período.</b> Si el camión tiene varios meses, se promedian sus notas pesando cada mes por los km que hizo.<br><br>
+        <b>Paso 3 — Comparación con su modelo.</b> A cada nota se le resta el promedio de su modelo.
+        Ejemplo: ralentí 7 contra un promedio de 5 → +2.<br><br>
+        <b>Paso 4 — Resultado.</b> IER = 100 + suma de (peso × diferencia × {IER_PUNTOS_POR_NOTA}).
+        Si falta una nota (por ejemplo, la hoja no trae el dato), su peso se reparte entre las demás.
+        Si el camión hizo pocos km, el resultado se acerca a 100.<br><br>
         🟢 105 o más: Eficiente &nbsp;·&nbsp; 🟡 95–105: Normal &nbsp;·&nbsp; 🟠 85–95: Atención &nbsp;·&nbsp; 🔴 menos de 85: Crítico
-        </div>""", unsafe_allow_html=True)
-    with st.expander('ℹ️ ¿Por qué Z-Score + Tanh? (metodología)'):
-        st.markdown("""<div class="ier-method-box">
-        <b>Problema del ratio simple:</b><br>
-        • Un camión 50% mejor: ratio=2.0 | Un camión 50% peor: ratio=0.67 — asimetría injusta<br><br>
-        <b>Solución — Z-Score + Tanh:</b><br>
-        Paso 1 — Z = (valor − promedio_modelo) / desv.std_modelo<br>
-        Paso 2 — Ajuste de dirección (consumo bajo=bueno → invertir z)<br>
-        Paso 3 — score = 1.0 + 1.5 × tanh(0.4 × z)<br>
-        &nbsp;&nbsp;→ z=0 → score=1.0 → IER=100 | z=+1 → score≈1.57 | z=−1 → score≈0.43
         </div>""", unsafe_allow_html=True)
     if not df_ier.empty:
         cats=df_ier['CLASIFICACION'].value_counts()
@@ -1727,22 +1552,19 @@ if pg == "Dashboard Principal":
             if subset.empty: continue
             hover=[]
             for _,row in subset.iterrows():
-                if row['TIENE_CONSUMO']:
-                    cons_txt=(f"real {row['L100KM']:.1f} vs esperado {row['L100KM_ESP']:.1f} L/100km ({row['DESVIO_PCT']:+.1f}%)")
-                else:
-                    cons_txt="sin datos válidos"
-                ton_txt=(f"{row['TON_VIAJE']:.1f} t/viaje" if pd.notnull(row['TON_VIAJE']) else "peso sin dato válido")
-                ral_txt=(f"{row['RALENTI_PCT']:.1f}% · score: {row['SCORE_RALENTI']:.2f}" if row['TIENE_RALENTI'] else "sin datos")
-                severidad = row.get('SEVERIDAD', 0)
-                sc_man = row.get('SCORE_CONDUCCION', np.nan)
-                sc_man_txt = f"{sc_man:.2f}/10 · score: {row['SCORE_MANEJO']:.2f}" if pd.notnull(sc_man) else "sin datos"
+                _lin=[]
+                for _k in IER_PESOS:
+                    _n=row['NOTA_'+_k]; _nm=row['NOTA_'+_k+'_MOD']; _p=row['PTS_'+_k]
+                    if pd.isnull(_n): _lin.append(f"{IER_NOMBRES[_k]}: sin dato"); continue
+                    _extra=''
+                    if _k=='RALENTI':
+                        _extra=(f" ({row['RALENTI_PCT']:.1f}%)" if pd.notnull(row['RALENTI_PCT']) else
+                                (f" (letra {row['RALENTI_LETRA']})" if row['RALENTI_LETRA'] else ''))
+                    _pt=f" → {_p:+.1f} pts" if pd.notnull(_p) else ''
+                    _lin.append(f"{IER_NOMBRES[_k]}: {_n:.1f}/10{_extra} vs prom. {_nm:.1f}{_pt}")
+                _km_t=f"{row['KM']:,.0f}" if pd.notnull(row['KM']) else 'sin dato'
                 hover.append(f"<b>{row['DOMINIO']}</b> ({row['MODELO']})<br>IER: <b>{row['IER']:.1f}</b> — {row['CLASIFICACION']}<br>"
-                             f"Consumo (40%): {cons_txt} · score: {row['SCORE_CONSUMO']:.2f}<br>"
-                             f"&nbsp;&nbsp;ajustes: carga {row['AJ_CARGA_PCT']:+.1f}% ({ton_txt}) · ruta {row['AJ_RUTA_PCT']:+.1f}%<br>"
-                             f"Conducción (25%): {sc_man_txt}<br>"
-                             f"Ralentí (20%): {ral_txt}<br>"
-                             f"Velocidad (15%): severidad {severidad:.0f} km/h acum. · {int(row['EXCESOS'])} eventos · score: {row['SCORE_VEL']:.2f}<br>"
-                             f"KM: {row['KM']:,.0f}")
+                             + '<br>'.join(_lin) + f"<br>KM: {_km_t} · meses: {int(row['MESES'])}")
             fig_ier.add_trace(go.Bar(y=subset['DOMINIO'],x=subset['IER'],name=modelo,orientation='h',
                 marker=dict(color=[ier_bar_color(v) for v in subset['IER']],line=dict(color='rgba(255,255,255,0.15)',width=1)),
                 text=[f"{v:.1f}" for v in subset['IER']],textposition='outside',textfont=dict(color='#e2e8f0',size=10),
@@ -1757,32 +1579,20 @@ if pg == "Dashboard Principal":
         st.plotly_chart(fig_ier, use_container_width=True)
         st.caption('Verde = mejor que su modelo · Rojo = peor · Línea amarilla = base 100 · Hover para detalle completo')
         with st.expander('📋 Ver tabla detallada IER (todos los componentes)'):
-            show_cols=['DOMINIO','MODELO','IER','CLASIFICACION','L100KM','L100KM_ESP','DESVIO_PCT',
-                       'AJ_CARGA_PCT','TON_VIAJE','N_VIAJES','AJ_RUTA_PCT','RUTA_PRINCIPAL',
-                       'SCORE_CONDUCCION','RALENTI_PCT','RALENTI_MOD','EXCESOS','SEVERIDAD','SEVERIDAD_MOD','VEL_MAX','KM',
-                       'SCORE_CONSUMO','SCORE_MANEJO','SCORE_RALENTI','SCORE_VEL']
-            ier_show=df_ier[[c for c in show_cols if c in df_ier.columns]].copy()
-            col_rename={'DOMINIO':'Patente','MODELO':'Modelo','IER':'IER','CLASIFICACION':'Clasificación',
-                'L100KM':'L/100km real','L100KM_ESP':'L/100km esperado','DESVIO_PCT':'Desvío %',
-                'AJ_CARGA_PCT':'Ajuste carga %','TON_VIAJE':'t/viaje','N_VIAJES':'Viajes',
-                'AJ_RUTA_PCT':'Ajuste ruta %','RUTA_PRINCIPAL':'Ruta principal',
-                'SCORE_CONDUCCION':'Score Conducción (/10)',
-                'RALENTI_PCT':'% Ralentí','RALENTI_MOD':'% Ralentí prom mod.',
-                'EXCESOS':f'Cant. Excesos >{LIMITE_VELOCIDAD}km/h',
-                'SEVERIDAD':'Severidad total (km/h acum.)','SEVERIDAD_MOD':'Sev. total prom mod.',
-                'VEL_MAX':'Vel. Máx (km/h)','KM':'KM total',
-                'SCORE_CONSUMO':'S.Consumo (40%)','SCORE_MANEJO':'S.Manejo (25%)',
-                'SCORE_RALENTI':'S.Ralentí (20%)','SCORE_VEL':'S.Vel (15%)'}
-            ier_show=ier_show.rename(columns=col_rename)
-            for c in ['IER','L/100km real','L/100km esperado','Desvío %','Ajuste carga %','t/viaje','Ajuste ruta %',
-                      '% Ralentí','% Ralentí prom mod.','Severidad total (km/h acum.)','Sev. total prom mod.','Score Conducción (/10)']:
-                if c in ier_show.columns: ier_show[c]=ier_show[c].round(2)
-            for c in ['S.Consumo (40%)','S.Manejo (25%)','S.Ralentí (20%)','S.Vel (15%)']:
-                if c in ier_show.columns: ier_show[c]=ier_show[c].round(3)
-            if 'KM total' in ier_show.columns: ier_show['KM total']=ier_show['KM total'].apply(lambda x:f'{x:,.0f}')
-            st.dataframe(ier_show, use_container_width=True, hide_index=True)
-            st.caption('Desvío % = (real − esperado) / esperado. Negativo = gastó menos de lo esperado (bueno). '
-                       'Esperado = mediana del modelo en el mismo mes × ajuste carga × ajuste ruta.')
+            _cols_t=['DOMINIO','MODELO','IER','CLASIFICACION','SCORE_CONDUCCION','RALENTI_PCT','RALENTI_LETRA']
+            _ren={'DOMINIO':'Patente','MODELO':'Modelo','IER':'IER','CLASIFICACION':'Clasificación',
+                  'SCORE_CONDUCCION':'Score general (hoja)','RALENTI_PCT':'% Ralentí (hoja)','RALENTI_LETRA':'Ralentí letra (hoja)',
+                  'KM':'KM','MESES':'Meses'}
+            for _k in IER_PESOS:
+                _cols_t+=['NOTA_'+_k,'PTS_'+_k]
+                _ren['NOTA_'+_k]=f'Nota {IER_NOMBRES[_k]}'; _ren['PTS_'+_k]=f'Pts {IER_NOMBRES[_k]} ({IER_PESOS[_k]*100:.0f}%)'
+            _cols_t+=['KM','MESES']
+            ier_show=df_ier[_cols_t].copy()
+            for _c in ier_show.columns:
+                if ier_show[_c].dtype.kind=='f': ier_show[_c]=ier_show[_c].round(1)
+            ier_show['KM']=ier_show['KM'].apply(lambda x:f'{x:,.0f}' if pd.notnull(x) else '—')
+            st.dataframe(ier_show.rename(columns=_ren), use_container_width=True, hide_index=True)
+            st.caption('Nota = 0 a 10 (más alto = mejor). Pts = cuánto suma o resta ese componente al IER frente al promedio del modelo.')
     else:
         st.info('Sin datos suficientes para calcular el IER.')
     if not df_vel_filtrado.empty and 'DOMINIO' in df_vel_filtrado.columns:
@@ -1995,7 +1805,7 @@ if pg == "Dashboard Principal":
     with st.expander(f'Ver datos completos {anio_sel}'):
         cols_s=[c for c in ['DOMINIO','MARCA','MODELO','FECHA','KM','LITROS','L100KM','RALENTI_PCT','RALENTI'] if c in df.columns]
         st.dataframe(df[cols_s], use_container_width=True, height=380)
-    st.caption(f'Datos {anio_sel}: Google Sheets Expreso Diemar | Precio: {precio_fuente} | Excesos: satelital >{LIMITE_VELOCIDAD} km/h | Actualización cada 10 min')
+    st.caption(f'Datos {anio_sel}: Google Sheets Expreso Diemar | Excesos: satelital >{LIMITE_VELOCIDAD} km/h | Actualización cada 10 min')
 # ═══════════════════════════════════════════════════════════════════════════════
 #  PESTAÑA 2 — MODELO PREDICTIVO
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2005,9 +1815,8 @@ elif pg == "Modelo Predictivo":
     with col_title2:
         st.markdown("""<div style='padding:8px 0;'>
         <div style='font-size:1.6rem;font-weight:800;color:#f1f5f9;'>Modelo Predictivo &mdash; LAD</div>
-        <div style='font-size:.9rem;color:#94a3b8;margin-top:4px;'>Entrenado con todo el histórico &middot; Regresión polinomial &middot; Simulador What-If</div>
+        <div style='font-size:.9rem;color:#94a3b8;margin-top:4px;'>Entrenado con todo el histórico &middot; Regresión polinomial</div>
         </div>""", unsafe_allow_html=True)
-    st.markdown(f'<span class="price-badge">&#9981; Precio gasoil: <b>${precio_gasoil:,.0f}/L</b></span>&nbsp;&nbsp;<span style="font-size:.75rem;color:#94a3b8;">Fuente: {precio_fuente}</span>', unsafe_allow_html=True)
     anos_en_hist=(sorted(df_full_clean['FECHA'].dt.year.unique().tolist()) if 'FECHA' in df_full_clean.columns else [])
     anos_str=" · ".join(str(a) for a in anos_en_hist)
     st.markdown(f'<div class="training-badge">🧠 Modelo entrenado con {n_meses_entrenamiento} meses históricos ({anos_str})</div>', unsafe_allow_html=True)
@@ -2027,20 +1836,20 @@ elif pg == "Modelo Predictivo":
         pred_l100=np.clip(model_l100.predict(Xf),0,100); pred_lts=np.clip(model_lts.predict(Xf),0,None)
         meses_fut=[(ultimo+i+1).strftime('%b %Y') for i in range(n_pred)]
         st.markdown(f'<div class="sec-title">Predicción meses restantes {ultimo.year} ({n_pred} meses)</div>', unsafe_allow_html=True)
-        def _pred_card(c, mes, l100_p, lts_p, costo_p):
+        def _pred_card(c, mes, l100_p, lts_p):
             c.markdown(f'''<div class="kpi-card kpi-purple" style="padding:16px 18px;">
               <div class="kpi-label">Predicción {mes}</div>
               <div style="font-size:1.55rem;font-weight:800;color:#f1f5f9;line-height:1.15;margin-top:2px;">{l100_p:.2f} <span style="font-size:.85rem;color:#94a3b8;font-weight:600;">L/100km</span></div>
-              <div style="font-size:.78rem;color:#94a3b8;margin-top:6px;">{lts_p:,.0f} L · ${costo_p/1e6:.2f}M</div>
+              <div style="font-size:.78rem;color:#94a3b8;margin-top:6px;">{lts_p:,.0f} L</div>
             </div>''', unsafe_allow_html=True)
         for _row_start in range(0, n_pred, 4):
             _cols = st.columns(4)
             for _c, _idx in zip(_cols, range(_row_start, min(_row_start+4, n_pred))):
                 _mes=meses_fut[_idx]; _l100p=pred_l100[_idx]; _ltsp=pred_lts[_idx]
-                _pred_card(_c, _mes, _l100p, _ltsp, _ltsp*precio_gasoil)
+                _pred_card(_c, _mes, _l100p, _ltsp)
         st.divider()
         st.markdown(f'<div class="sec-title">🎯 Consumo Esperado Próximo Mes — {meses_fut[0]}</div>', unsafe_allow_html=True)
-        _next_l100=float(pred_l100[0]); _next_lts=float(pred_lts[0]); _next_costo=_next_lts*precio_gasoil
+        _next_l100=float(pred_l100[0]); _next_lts=float(pred_lts[0])
         _sigma=float(std_res); _ult_real=float(hist['L100'].iloc[-1])
         _delta_vs_ult=_next_l100-_ult_real
         _low1,_high1=_next_l100-_sigma,_next_l100+_sigma
@@ -2071,7 +1880,7 @@ elif pg == "Modelo Predictivo":
         with gc2:
             st.markdown(f'<div class="kpi-card"><div class="kpi-label">Consumo esperado</div><div class="kpi-value">{_next_l100:.2f}</div><div class="kpi-sub">L/100km · {meses_fut[0]} · {_delta_vs_ult:+.2f} vs último mes</div></div>', unsafe_allow_html=True)
             st.markdown(f'<div class="kpi-card kpi-purple"><div class="kpi-label">Desvío esperado (±1σ)</div><div class="kpi-value">±{_sigma:.2f}</div><div class="kpi-sub">rango {_low1:.2f} – {_high1:.2f} L/100km</div></div>', unsafe_allow_html=True)
-            st.markdown(f'<div class="kpi-card kpi-amber"><div class="kpi-label">Litros / costo esperado</div><div class="kpi-value">${_next_costo/1e6:.2f}M</div><div class="kpi-sub">{_next_lts:,.0f} L @ ${precio_gasoil:,.0f}/L</div></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="kpi-card kpi-amber"><div class="kpi-label">Litros esperados</div><div class="kpi-value">{_next_lts:,.0f}</div><div class="kpi-sub">litros · {meses_fut[0]}</div></div>', unsafe_allow_html=True)
         st.divider()
         st.markdown('<div class="sec-title">Evolución histórica completa con Proyección</div>', unsafe_allow_html=True)
         all_labels=[str(p) for p in hist['MES_PERIODO']]+meses_fut
@@ -2126,24 +1935,9 @@ elif pg == "Modelo Predictivo":
                 st.markdown(f'<div class="alert-ok"><b>✅ Sin desvío — {ultimo_real_mes}</b><br>Consumo real: <b>{ultimo_real_l100:.2f} L/100km</b> &nbsp;|&nbsp; Predicción: <b>{pred_ultimo:.2f} L/100km</b><br>Desvío: <b>{desvio:+.2f} L/100km ({desvio_pct:+.1f}%)</b> — dentro del intervalo esperado (±{umbral:.2f})</div>', unsafe_allow_html=True)
         else:
             st.info(f'No hay suficiente historial previo a {mes_eval} para evaluar el desvío (se necesitan ≥3 meses anteriores).')
-        st.divider()
-        st.markdown('<div class="sec-title">🎨 Simulador What-If</div>', unsafe_allow_html=True)
-        delta_precio_pct=st.slider('💸 Variación precio combustible (%)',min_value=-30,max_value=50,value=0,step=1)
-        precio_sim=precio_gasoil*(1+delta_precio_pct/100)
-        wf1,wf2=st.columns(2)
-        with wf1:
-            st.markdown(f'<div class="kpi-card kpi-amber"><div class="kpi-label">Precio Simulado</div><div class="kpi-value">${precio_sim:,.0f}/L</div><div class="kpi-sub">{delta_precio_pct:+.1f}% vs hoy</div></div>', unsafe_allow_html=True)
-        with wf2:
-            costo_sim_m1=pred_lts[0]*precio_sim/1e6; costo_base_m1=pred_lts[0]*precio_gasoil/1e6; diff_costo=costo_sim_m1-costo_base_m1
-            color_wf2='kpi-red' if diff_costo>0 else 'kpi-green'
-            st.markdown(f'<div class="kpi-card {color_wf2}"><div class="kpi-label">Costo {meses_fut[0]}</div><div class="kpi-value">${costo_sim_m1:.2f}M</div><div class="kpi-sub">{diff_costo:+.2f}M vs base</div></div>', unsafe_allow_html=True)
-        cost_df=pd.DataFrame({'Mes':meses_fut,'L/100km pred.':[round(v,2) for v in pred_l100],'Litros est.':[round(v,0) for v in pred_lts],
-            'Costo base M$':[round(v*precio_gasoil/1e6,2) for v in pred_lts],'Costo simulado M$':[round(v*precio_sim/1e6,2) for v in pred_lts],
-            'Dif. M$':[round(v*(precio_sim-precio_gasoil)/1e6,2) for v in pred_lts]})
-        st.dataframe(cost_df, use_container_width=True, hide_index=True)
     else:
         st.info('Se necesitan al menos 2 meses de datos históricos para el modelo predictivo.')
-    st.caption(f'Modelo entrenado con {n_meses_entrenamiento} meses | Precio: {precio_fuente} | Actualización cada 10 min')
+    st.caption(f'Modelo entrenado con {n_meses_entrenamiento} meses | Actualización cada 10 min')
 # ═══════════════════════════════════════════════════════════════════════════════
 #  PESTAÑA 3 — ANÁLISIS POR PATENTE
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2168,9 +1962,14 @@ elif pg == "Análisis por Patente":
     resumen=resumen[resumen['KM_TOTAL']>0].sort_values('L100KM_PROM',ascending=False)
     resumen['MODELO']=resumen['DOMINIO'].apply(asignar_modelo)
     if not df_ier.empty:
-        resumen=resumen.merge(df_ier[['DOMINIO','IER','CLASIFICACION','EXCESOS','VEL_MAX']],on='DOMINIO',how='left')
+        resumen=resumen.merge(df_ier[['DOMINIO','IER','CLASIFICACION']],on='DOMINIO',how='left')
     else:
-        resumen['IER']='—'; resumen['CLASIFICACION']='—'; resumen['EXCESOS']=0; resumen['VEL_MAX']=0
+        resumen['IER']='—'; resumen['CLASIFICACION']='—'
+    if not df_vel_filtrado.empty and 'DOMINIO' in df_vel_filtrado.columns:
+        resumen=resumen.merge(df_vel_filtrado.groupby('DOMINIO').agg(EXCESOS=('DOMINIO','size'),VEL_MAX=('VELOCIDAD','max')).reset_index(),on='DOMINIO',how='left')
+    else:
+        resumen['EXCESOS']=0; resumen['VEL_MAX']=0
+    resumen['EXCESOS']=resumen['EXCESOS'].fillna(0).astype(int); resumen['VEL_MAX']=resumen['VEL_MAX'].fillna(0)
     if resumen.empty: st.warning('Sin datos suficientes.'); st.stop()
     patente_max=resumen.iloc[0]; patente_min=resumen.iloc[-1]
     st.markdown(f'<div class="sec-title">⚡ Destacados {anio_sel}</div>', unsafe_allow_html=True)
@@ -2234,49 +2033,36 @@ elif pg == "Análisis por Patente":
             pk4.metric('L/100km promedio',f'{l100_prom_pat:.2f}'); pk5.metric('Litros totales',f'{lts_total_pat:,.0f}')
             if not df_ier.empty and pat_sel in df_ier['DOMINIO'].values:
                 ier_row=df_ier[df_ier['DOMINIO']==pat_sel].iloc[0]
-                st.markdown('<div class="sec-title">📊 Índice de Eficiencia Relativa (IER v8)</div>', unsafe_allow_html=True)
+                _mod_ier=ier_row['MODELO']
+                st.markdown('<div class="sec-title">📊 Índice de Eficiencia Relativa (IER v9)</div>', unsafe_allow_html=True)
                 ier_v=ier_row['IER']
                 sc_color=('#22c55e' if ier_v>=105 else ('#f59e0b' if ier_v>=95 else ('#f97316' if ier_v>=85 else '#ef4444')))
                 ia1,ia2,ia3=st.columns([1,2,2])
                 with ia1:
-                    st.markdown(f'<div class="ier-gauge-wrap"><div class="kpi-label">IER v8</div><div class="ier-score-big" style="color:{sc_color};">{ier_v:.1f}</div><div class="ier-clasif">{ier_row["CLASIFICACION"]}</div><div style="font-size:.72rem;color:#94a3b8;margin-top:6px;">base 100 = prom. {modelo_pat}</div></div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="ier-gauge-wrap"><div class="kpi-label">IER v9</div><div class="ier-score-big" style="color:{sc_color};">{ier_v:.1f}</div><div class="ier-clasif">{ier_row["CLASIFICACION"]}</div><div style="font-size:.72rem;color:#94a3b8;margin-top:6px;">base 100 = prom. {_mod_ier}</div></div>', unsafe_allow_html=True)
                 with ia2:
-                    st.markdown('<div style="font-size:.8rem;color:#94a3b8;font-weight:600;margin-bottom:6px;">Componentes del IER (40/25/20/15)</div>', unsafe_allow_html=True)
-                    def comp_bar(label,score,peso):
-                        pct=min(int(score*50),100); bc='#22c55e' if score>=1 else '#ef4444'
-                        st.markdown(f'<div class="ier-comp-row"><div class="ier-comp-label">{label} <span style="color:#94a3b8;">({peso}%)</span></div><div class="ier-comp-bar-bg"><div class="ier-comp-bar" style="width:{pct}%;background:{bc}"></div></div><div class="ier-comp-val" style="color:{bc};">{score*100:.0f}</div></div>', unsafe_allow_html=True)
-                    comp_bar('⛽ Consumo vs. esperado',ier_row['SCORE_CONSUMO'],40)
-                    comp_bar('🎯 Score conducción',ier_row['SCORE_MANEJO'],25)
-                    comp_bar('⏱️ Ralentí',ier_row['SCORE_RALENTI'],20)
-                    comp_bar(f'🚨 Severidad vel.',ier_row['SCORE_VEL'],15)
+                    st.markdown('<div style="font-size:.8rem;color:#94a3b8;font-weight:600;margin-bottom:6px;">Notas de 0 a 10 (barra) y puntos que suma o resta al IER</div>', unsafe_allow_html=True)
+                    for _k,_w in IER_PESOS.items():
+                        _n=ier_row['NOTA_'+_k]; _p=ier_row['PTS_'+_k]
+                        if pd.isnull(_n):
+                            st.markdown(f'<div class="ier-comp-row"><div class="ier-comp-label">{IER_NOMBRES[_k]} <span style="color:#94a3b8;">({_w*100:.0f}%)</span></div><div class="ier-comp-val" style="color:#94a3b8;">sin dato</div></div>', unsafe_allow_html=True)
+                            continue
+                        _bc='#22c55e' if (pd.isnull(_p) or _p>=0) else '#ef4444'
+                        _pt=f'{_p:+.1f}' if pd.notnull(_p) else '—'
+                        st.markdown(f'<div class="ier-comp-row"><div class="ier-comp-label">{IER_NOMBRES[_k]} <span style="color:#94a3b8;">({_w*100:.0f}%)</span></div><div class="ier-comp-bar-bg"><div class="ier-comp-bar" style="width:{int(min(max(_n,0),10)*10)}%;background:{_bc}"></div></div><div class="ier-comp-val" style="color:{_bc};">{_n:.1f} · {_pt}</div></div>', unsafe_allow_html=True)
                 with ia3:
-                    st.markdown(f'<div style="font-size:.8rem;color:#94a3b8;font-weight:600;margin-bottom:6px;">Esta unidad vs. promedio {modelo_pat}</div>', unsafe_allow_html=True)
-                    severidad_u = ier_row.get('SEVERIDAD', 0)
-                    severidad_m = ier_row.get('SEVERIDAD_MOD', 0)
-                    delta_sev = severidad_u - severidad_m
-                    if ier_row['TIENE_CONSUMO']:
-                        st.metric('⛽ L/100km real vs. esperado',f"{ier_row['L100KM']:.2f}",
-                                  f"{ier_row['DESVIO_PCT']:+.1f}% vs esperado ({ier_row['L100KM_ESP']:.2f})",delta_color='inverse')
-                        _ton_t = f"{ier_row['TON_VIAJE']:.1f} t/viaje" if pd.notnull(ier_row['TON_VIAJE']) else 'peso sin dato válido'
-                        _ruta_t = f" · ruta principal: {ier_row['RUTA_PRINCIPAL']}" if ier_row['RUTA_PRINCIPAL'] else ''
-                        st.caption(f"Ajuste por carga {ier_row['AJ_CARGA_PCT']:+.1f}% ({_ton_t}) · ajuste por ruta {ier_row['AJ_RUTA_PCT']:+.1f}%{_ruta_t}")
-                    else:
-                        st.metric('⛽ L/100km real vs. esperado','sin datos','peso redistribuido a los otros componentes')
-                    st.metric(f'Severidad vel. (km/h acum. sobre {LIMITE_VELOCIDAD})',f"{severidad_u:.0f}",f"{delta_sev:+.0f} vs prom. {modelo_pat} ({severidad_m:.0f})",delta_color='inverse')
-                    st.metric(f'Eventos >{LIMITE_VELOCIDAD} km/h',f"{int(ier_row['EXCESOS'])} eventos",'ref. — la severidad usa km/h acumulados')
-                    sc_man_v = ier_row.get('SCORE_CONDUCCION', np.nan)
-                    sc_man_m = ier_row.get('SCORE_MANEJO_MOD', np.nan)
-                    if pd.notnull(sc_man_v):
-                        delta_man = sc_man_v - (sc_man_m if pd.notnull(sc_man_m) else sc_man_v)
-                        st.metric('🎯 Score conducción',f"{sc_man_v:.2f}/10",f"{delta_man:+.2f} vs prom. {modelo_pat} ({sc_man_m:.2f})" if pd.notnull(sc_man_m) else 'sin promedio',delta_color='normal')
-                    else:
-                        st.metric('🎯 Score conducción','sin datos','peso redistribuido a los otros componentes')
-                    if ier_row['TIENE_RALENTI']:
-                        _ral_m = ier_row.get('RALENTI_MOD', np.nan)
-                        st.metric('⏱️ % Ralentí',f"{ier_row['RALENTI_PCT']:.1f}%",
-                                  f"{ier_row['RALENTI_PCT']-_ral_m:+.1f} pts vs prom. {modelo_pat} ({_ral_m:.1f}%)" if pd.notnull(_ral_m) else 'sin promedio',delta_color='inverse')
-                    else:
-                        st.metric('⏱️ % Ralentí','sin datos','peso redistribuido a los otros componentes')
+                    st.markdown(f'<div style="font-size:.8rem;color:#94a3b8;font-weight:600;margin-bottom:6px;">Esta unidad vs. promedio {_mod_ier}</div>', unsafe_allow_html=True)
+                    _sc=ier_row['SCORE_CONDUCCION']; _scm=ier_row['SCORE_MOD']
+                    if pd.notnull(_sc):
+                        st.metric('🎯 Score general (hoja)',f"{_sc:.2f}",f"{_sc-_scm:+.2f} vs prom. {_mod_ier} ({_scm:.2f})" if pd.notnull(_scm) else 'sin promedio')
+                    if pd.notnull(ier_row['RALENTI_PCT']):
+                        _rm=ier_row['RALENTI_PCT_MOD']
+                        st.metric('⏱️ % Ralentí (hoja)',f"{ier_row['RALENTI_PCT']:.1f}%",
+                                  f"{ier_row['RALENTI_PCT']-_rm:+.1f} pts vs prom. {_mod_ier} ({_rm:.1f}%)" if pd.notnull(_rm) else 'sin promedio',delta_color='inverse')
+                    elif ier_row['RALENTI_LETRA']:
+                        st.metric('⏱️ Ralentí (hoja)',f"Letra {ier_row['RALENTI_LETRA']}",f"nota {ier_row['NOTA_RALENTI']:.1f} vs prom. {ier_row['NOTA_RALENTI_MOD']:.1f}")
+                    _kmt=f"{ier_row['KM']:,.0f}" if pd.notnull(ier_row['KM']) else 'sin dato'
+                    st.metric('🛣️ KM del período',_kmt,f"{int(ier_row['MESES'])} meses en la planilla de conducción",delta_color='off')
             df_vel_pat=(df_vel_filtrado[df_vel_filtrado['DOMINIO']==pat_sel] if not df_vel_filtrado.empty else pd.DataFrame())
             if not df_vel_pat.empty:
                 st.markdown(f'<div class="sec-title">🚨 Excesos de Velocidad >{LIMITE_VELOCIDAD} km/h — {pat_sel}</div>', unsafe_allow_html=True)
@@ -2851,19 +2637,13 @@ elif pg == "🔧 Diagnóstico":
         _ok = d['err'] == 'OK'
         _color = '#22c55e' if _ok else '#ef4444'
         _icon  = '✅' if _ok else '❌'
+        _usadas = ' · '.join(f"{k}: <code>{v}</code>" for k, v in d.get('cols_usadas', {}).items())
         st.markdown(f"""
         <div style="background:#0f172a;border:1px solid #334155;border-radius:6px;padding:6px 10px;margin:3px 0;font-size:.78rem;font-family:monospace;color:#e2e8f0;">
-        {_icon} <b>{d['modelo']}</b> · gid={d['gid']} · HTTP <span style="color:{_color};font-weight:700;">{d['status']}</span> · filas: {d['rows']} · col: <code>{d['col_score']}</code> · {d['err']}
+        {_icon} <b>{d['modelo']}</b> · gid={d['gid']} · HTTP <span style="color:{_color};font-weight:700;">{d['status']}</span> · filas: {d['rows']} · {d['err']}
+        · patentes: {d.get('patentes','—')} · meses: {d.get('meses','—')}<br>
+        Columnas usadas → {_usadas}
         </div>""", unsafe_allow_html=True)
-        if 'dominio_raw_sample' in d:
-            st.markdown(f"""
-            <div style="background:#0f172a;border:1px dashed #64748b;border-radius:6px;padding:6px 10px;margin:3px 0 10px 0;font-size:.72rem;font-family:monospace;color:#94a3b8;">
-            DOMINIO crudo (antes de normalizar) — repr: {d['dominio_raw_sample']}<br>
-            largos: {d['dominio_raw_lens']}<br>
-            <b style="color:#fbbf24;">FILTRO FINAL:</b> de {d['n_total']} filas → MES parseable: {d['mes_ok']} · DOMINIO válido (len&gt;2): {d['dom_ok']} · SCORE parseable: {d['score_ok']}<br>
-            MES crudo — repr: {d['mes_raw_sample']}<br>
-            SCORE crudo — repr: {d['score_raw_sample']}
-            </div>""", unsafe_allow_html=True)
     st.markdown('## 🔧 Arreglos / Reparaciones')
     _ok_arr = (df_arreglos_raw is not None) and (not df_arreglos_raw.empty)
     if _ok_arr:
@@ -2877,21 +2657,6 @@ elif pg == "🔧 Diagnóstico":
         Columnas detectadas → patente: <code>{arreglos_diag.get('col_dom')}</code> · fecha: <code>{arreglos_diag.get('col_fecha')}</code> · monto: <code>{arreglos_diag.get('col_monto')}</code><br>
         Columnas en hoja: {arreglos_diag.get('cols')}
         </div>""", unsafe_allow_html=True)
-    st.markdown('## ⛽ Precio gasoil (X10 — fuente del precio)')
-    _ok_gc = not (gasto_comb_prom is None or (isinstance(gasto_comb_prom,float) and np.isnan(gasto_comb_prom)))
-    if _ok_gc:
-        _det_gc = f'${gasto_comb_prom:,.0f} = monto estimado X10 promedio del mes {gasto_comb_mes} ({gasto_comb_n} cargas) → usado como precio gasoil'
-    else:
-        _det_gc = f'Sin datos X10 → cae a valor base manual $2.300. {gasto_comb_diag.get("err","")}'
-    _diag_card('Precio gasoil desde X10 (col I, filtro col F = X10, mes más cercano a hoy)', _ok_gc, _det_gc, f'Sheet: {GASTO_COMB_SHEET_ID} · gid={GASTO_COMB_GID}')
-    if isinstance(gasto_comb_diag, dict):
-        st.markdown(f"""
-        <div style="background:#0f172a;border:1px solid #334155;border-radius:6px;padding:6px 10px;margin:3px 0;font-size:.78rem;font-family:monospace;color:#e2e8f0;">
-        Filas totales hoja: {gasto_comb_diag.get('rows')} · Filtro tipo: <code>{gasto_comb_diag.get('tipo_filter')}</code> · Mes detectado: <code>{gasto_comb_diag.get('mes')}</code> · Filas del mes: {gasto_comb_diag.get('n_mes')}<br>
-        Columnas hoja: {gasto_comb_diag.get('cols')}
-        </div>""", unsafe_allow_html=True)
-    st.markdown('## ⛽ Precio combustible')
-    _diag_card('Precio gasoil', True, f'${precio_gasoil:,.0f} / L', f'Fuente: {precio_fuente}')
     st.divider()
     st.markdown('### 📋 Muestra de telemetría')
     if not df_raw.empty:
