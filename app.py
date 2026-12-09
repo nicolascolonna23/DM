@@ -1,6 +1,6 @@
 # ═══════════════════════════════════════════════════════════════════════════════
 #  EXPRESO DIEMAR — Dashboard de Monitoreo de Flota v4
-#  IER v9: todo desde la planilla de conducción (score, ralentí, anticipación, suavidad, motor)
+#  IER v9: planilla de conducción (ralentí, suavidad, anticipación, motor) + km por mes
 # ═══════════════════════════════════════════════════════════════════════════════
 import pandas as pd
 import streamlit as st
@@ -780,19 +780,20 @@ def asignar_modelo(dominio):
 # Cada camión se compara con el promedio de SU modelo (Stralis, S-Way, Scania),
 # porque cada marca mide distinto. Las notas van de 0 a 10 (más alto = mejor).
 # IER = 100 + Σ peso × (nota del camión − nota promedio del modelo) × puntos por nota.
-# Los km (de la telemetría) solo sirven para ponderar los meses y para no sacar
-# conclusiones con pocos km.
+# El SCORE GENERAL de la hoja no se usa: es el resumen de estas mismas notas
+# (en Stralis es el promedio exacto de las 5 letras) y se contaría dos veces.
+# Km (de la telemetría): más km por mes que el promedio del modelo = mejor.
 IER_COMPONENTES = [   # (clave, nombre, peso)
-    ('GENERAL',      'Score general',          0.30),
-    ('RALENTI',      'Ralentí',                0.30),
-    ('ANTICIPACION', 'Anticipación / inercia', 0.15),
-    ('SUAVIDAD',     'Suavidad (acelerar y frenar)', 0.15),
-    ('MOTOR',        'Uso del motor / marchas', 0.10),
+    ('RALENTI',      'Ralentí',                       0.35),
+    ('KM',           'Km recorridos por mes',         0.20),
+    ('SUAVIDAD',     'Suavidad (acelerar y frenar)',  0.20),
+    ('ANTICIPACION', 'Anticipación / inercia',        0.15),
+    ('MOTOR',        'Uso del motor / marchas',       0.10),
 ]
+IER_NOTAS_HOJA = ['RALENTI', 'SUAVIDAD', 'ANTICIPACION', 'MOTOR']   # salen de la planilla
 IER_PESOS = {k: w for k, _, w in IER_COMPONENTES}
 IER_NOMBRES = {k: n for k, n, _ in IER_COMPONENTES}
 IER_PUNTOS_POR_NOTA = 10       # 1 punto de nota (sobre 10) por encima del promedio = +10 de IER
-IER_KM_CONFIANZA = 3000        # con pocos km el IER se acerca a 100
 IER_RANGO = (40.0, 160.0)
 def calcular_ier(df_manejo, df_km=None):
     """df_manejo: salida de cargar_datos_manejo() ya filtrada al período.
@@ -800,7 +801,7 @@ def calcular_ier(df_manejo, df_km=None):
     if df_manejo is None or df_manejo.empty:
         return pd.DataFrame()
     m = df_manejo.copy()
-    notas = ['NOTA_' + k for k in IER_PESOS]
+    notas = ['NOTA_' + k for k in IER_NOTAS_HOJA]
     m = m[m[notas].notna().any(axis=1)].copy()
     if m.empty:
         return pd.DataFrame()
@@ -820,17 +821,22 @@ def calcular_ier(df_manejo, df_km=None):
         return np.average(g.loc[ok, c], weights=g.loc[ok, 'W']) if ok.any() else np.nan
     filas = []
     for dom, g in m.groupby('DOMINIO'):
+        _km_ok = g['KM'].notna()
         f = {'DOMINIO': dom, 'MODELO': g['MODELO'].iloc[0],
-             'KM': float(g['KM'].sum()) if g['KM'].notna().any() else np.nan,
+             'KM': float(g.loc[_km_ok, 'KM'].sum()) if _km_ok.any() else np.nan,
+             'KM_MES': float(g.loc[_km_ok, 'KM'].mean()) if _km_ok.any() else np.nan,
              'MESES': int(g['MES'].nunique()),
              'SCORE_CONDUCCION': _prom_pond(g, 'SCORE_CONDUCCION'),
              'RALENTI_PCT': _prom_pond(g, 'RALENTI_PCT')}
-        for k in IER_PESOS:
+        for k in IER_NOTAS_HOJA:
             f['NOTA_' + k] = _prom_pond(g, 'NOTA_' + k)
         letras = g['RALENTI_LETRA'].replace('', np.nan).dropna()
         f['RALENTI_LETRA'] = letras.mode().iloc[0] if len(letras) else ''
         filas.append(f)
     agg = pd.DataFrame(filas)
+    # Nota de km: 5 = igual al promedio de km por mes del modelo, 10 = el doble, 0 = nada.
+    agg['KM_MES_MOD'] = agg.groupby('MODELO')['KM_MES'].transform('mean')
+    agg['NOTA_KM'] = (5 * agg['KM_MES'] / agg['KM_MES_MOD'].where(agg['KM_MES_MOD'] > 0)).clip(0, 10)
     # ── comparación contra el promedio del modelo ───────────────────────────
     for k in IER_PESOS:
         c = 'NOTA_' + k
@@ -847,17 +853,14 @@ def calcular_ier(df_manejo, df_km=None):
         if tot <= 0:
             return 0.0
         return sum(w / tot * r['DIF_' + k] for k, w in disp.items()) * IER_PUNTOS_POR_NOTA
-    agg['DESVIO_BRUTO'] = agg.apply(_ier, axis=1)
-    km_conf = agg['KM'].fillna(0)
-    agg['CONFIANZA'] = np.where(agg['KM'].notna(), km_conf / (km_conf + IER_KM_CONFIANZA), 1.0)
-    agg['IER'] = (100 + agg['DESVIO_BRUTO'] * agg['CONFIANZA']).clip(*IER_RANGO).round(1)
+    agg['IER'] = (100 + agg.apply(_ier, axis=1)).clip(*IER_RANGO).round(1)
     for k in IER_PESOS:   # aporte de cada componente al IER, en puntos
         agg['PTS_' + k] = np.nan
     for i, r in agg.iterrows():
         disp = {k: w for k, w in IER_PESOS.items() if pd.notnull(r['DIF_' + k])}
         tot = sum(disp.values())
         for k, w in disp.items():
-            agg.at[i, 'PTS_' + k] = round(w / tot * r['DIF_' + k] * IER_PUNTOS_POR_NOTA * r['CONFIANZA'], 1)
+            agg.at[i, 'PTS_' + k] = round(w / tot * r['DIF_' + k] * IER_PUNTOS_POR_NOTA, 1)
     agg['N_COMPONENTES'] = agg[['DIF_' + k for k in IER_PESOS]].notna().sum(axis=1)
     def clasif(v):
         if   v >= 105: return '🟢 Eficiente'
@@ -1498,7 +1501,8 @@ if pg == "Dashboard Principal":
     Cada camión se compara contra el promedio de <b>su mismo modelo</b>, porque cada marca mide distinto.<br>
     <b>Componentes</b> (nota de 0 a 10, más alto = mejor):&nbsp;{_pond_txt}<br>
     <b>Escala:</b> 100 = igual al promedio de su modelo. Cada punto de nota por encima del promedio suma {IER_PUNTOS_POR_NOTA} puntos de IER.<br>
-    <b>Km:</b> salen de la telemetría y solo sirven para pesar los meses y para acercar a 100 a los camiones con pocos km (menos de ~{IER_KM_CONFIANZA:,} km).<br>
+    <b>Km:</b> salen de la telemetría. Se compara el promedio de km por mes de cada camión contra el de su modelo: más km = mejor.<br>
+    <b>Score general:</b> no se usa en el IER porque es el resumen de estas mismas notas (se contaría dos veces). Se sigue mostrando como referencia.<br>
     <b>Escala de colores:</b>&nbsp;🟢 Eficiente ≥105 &nbsp;·&nbsp; 🟡 Normal 95–105 &nbsp;·&nbsp; 🟠 Atención 85–95 &nbsp;·&nbsp; 🔴 Crítico &lt;85
     </div>""", unsafe_allow_html=True)
     with st.expander('🧮 ¿Cómo se calcula el IER? (explicado simple)'):
@@ -1506,11 +1510,11 @@ if pg == "Dashboard Principal":
         <b>Paso 1 — Se pasa todo a notas de 0 a 10</b> (10 = mejor).<br>
         <table style="width:100%;font-size:.8rem;border-collapse:collapse;margin:6px 0;">
         <tr style="color:#94a3b8;"><td><b>Componente</b></td><td><b>Stralis</b></td><td><b>S-Way</b></td><td><b>Scania</b></td></tr>
-        <tr><td>Score general ({IER_PESOS['GENERAL']*100:.0f}%)</td><td>SCORE GENERAL</td><td>SCORE GENERAL</td><td>SCORE GENERAL</td></tr>
         <tr><td>Ralentí ({IER_PESOS['RALENTI']*100:.0f}%)</td><td>RALENTI_NOTA (letra)</td><td>Ralentí [%]</td><td>Ralentí (% del tiempo de motor)</td></tr>
         <tr><td>Anticipación ({IER_PESOS['ANTICIPACION']*100:.0f}%)</td><td>INERCIA_NOTA</td><td>Inercia [index]</td><td>Anticipación (%)</td></tr>
         <tr><td>Suavidad ({IER_PESOS['SUAVIDAD']*100:.0f}%)</td><td>BRUSCOS_NOTA</td><td>Aceleración y Deceleración [index]</td><td>Uso de los frenos (%)</td></tr>
         <tr><td>Motor ({IER_PESOS['MOTOR']*100:.0f}%)</td><td>RPM_NOTA y ACELERADOR_NOTA</td><td>Uso del motor [index]</td><td>Selección de marcha y pendientes (%)</td></tr>
+        <tr><td>Km por mes ({IER_PESOS['KM']*100:.0f}%)</td><td colspan="3">Telemetría: km por mes del camión ÷ promedio del modelo × 5 (promedio = 5, el doble = 10)</td></tr>
         </table>
         • Letras: A = 10 · B = 7,5 · C = 5 · D = 2,5 · E = 0.<br>
         • Índices y porcentajes de 0 a 100 (más alto = mejor): se dividen por 10.<br>
@@ -1519,8 +1523,7 @@ if pg == "Dashboard Principal":
         <b>Paso 3 — Comparación con su modelo.</b> A cada nota se le resta el promedio de su modelo.
         Ejemplo: ralentí 7 contra un promedio de 5 → +2.<br><br>
         <b>Paso 4 — Resultado.</b> IER = 100 + suma de (peso × diferencia × {IER_PUNTOS_POR_NOTA}).
-        Si falta una nota (por ejemplo, la hoja no trae el dato), su peso se reparte entre las demás.
-        Si el camión hizo pocos km, el resultado se acerca a 100.<br><br>
+        Si falta una nota (por ejemplo, la hoja no trae el dato), su peso se reparte entre las demás.<br><br>
         🟢 105 o más: Eficiente &nbsp;·&nbsp; 🟡 95–105: Normal &nbsp;·&nbsp; 🟠 85–95: Atención &nbsp;·&nbsp; 🔴 menos de 85: Crítico
         </div>""", unsafe_allow_html=True)
     if not df_ier.empty:
@@ -1557,6 +1560,8 @@ if pg == "Dashboard Principal":
                     _n=row['NOTA_'+_k]; _nm=row['NOTA_'+_k+'_MOD']; _p=row['PTS_'+_k]
                     if pd.isnull(_n): _lin.append(f"{IER_NOMBRES[_k]}: sin dato"); continue
                     _extra=''
+                    if _k=='KM' and pd.notnull(row['KM_MES']):
+                        _extra=f" ({row['KM_MES']:,.0f} km/mes)"
                     if _k=='RALENTI':
                         _extra=(f" ({row['RALENTI_PCT']:.1f}%)" if pd.notnull(row['RALENTI_PCT']) else
                                 (f" (letra {row['RALENTI_LETRA']})" if row['RALENTI_LETRA'] else ''))
@@ -1586,11 +1591,12 @@ if pg == "Dashboard Principal":
             for _k in IER_PESOS:
                 _cols_t+=['NOTA_'+_k,'PTS_'+_k]
                 _ren['NOTA_'+_k]=f'Nota {IER_NOMBRES[_k]}'; _ren['PTS_'+_k]=f'Pts {IER_NOMBRES[_k]} ({IER_PESOS[_k]*100:.0f}%)'
-            _cols_t+=['KM','MESES']
+            _cols_t+=['KM','KM_MES','MESES']; _ren['KM_MES']='KM por mes'
             ier_show=df_ier[_cols_t].copy()
             for _c in ier_show.columns:
                 if ier_show[_c].dtype.kind=='f': ier_show[_c]=ier_show[_c].round(1)
-            ier_show['KM']=ier_show['KM'].apply(lambda x:f'{x:,.0f}' if pd.notnull(x) else '—')
+            for _c in ['KM','KM_MES']:
+                ier_show[_c]=ier_show[_c].apply(lambda x:f'{x:,.0f}' if pd.notnull(x) else '—')
             st.dataframe(ier_show.rename(columns=_ren), use_container_width=True, hide_index=True)
             st.caption('Nota = 0 a 10 (más alto = mejor). Pts = cuánto suma o resta ese componente al IER frente al promedio del modelo.')
     else:
@@ -2054,7 +2060,7 @@ elif pg == "Análisis por Patente":
                     st.markdown(f'<div style="font-size:.8rem;color:#94a3b8;font-weight:600;margin-bottom:6px;">Esta unidad vs. promedio {_mod_ier}</div>', unsafe_allow_html=True)
                     _sc=ier_row['SCORE_CONDUCCION']; _scm=ier_row['SCORE_MOD']
                     if pd.notnull(_sc):
-                        st.metric('🎯 Score general (hoja)',f"{_sc:.2f}",f"{_sc-_scm:+.2f} vs prom. {_mod_ier} ({_scm:.2f})" if pd.notnull(_scm) else 'sin promedio')
+                        st.metric('🎯 Score general (hoja, no suma al IER)',f"{_sc:.2f}",f"{_sc-_scm:+.2f} vs prom. {_mod_ier} ({_scm:.2f})" if pd.notnull(_scm) else 'sin promedio')
                     if pd.notnull(ier_row['RALENTI_PCT']):
                         _rm=ier_row['RALENTI_PCT_MOD']
                         st.metric('⏱️ % Ralentí (hoja)',f"{ier_row['RALENTI_PCT']:.1f}%",
@@ -2063,6 +2069,8 @@ elif pg == "Análisis por Patente":
                         st.metric('⏱️ Ralentí (hoja)',f"Letra {ier_row['RALENTI_LETRA']}",f"nota {ier_row['NOTA_RALENTI']:.1f} vs prom. {ier_row['NOTA_RALENTI_MOD']:.1f}")
                     _kmt=f"{ier_row['KM']:,.0f}" if pd.notnull(ier_row['KM']) else 'sin dato'
                     st.metric('🛣️ KM del período',_kmt,f"{int(ier_row['MESES'])} meses en la planilla de conducción",delta_color='off')
+                    if pd.notnull(ier_row['KM_MES']) and pd.notnull(ier_row['KM_MES_MOD']):
+                        st.metric('🛣️ KM por mes',f"{ier_row['KM_MES']:,.0f}",f"{ier_row['KM_MES']-ier_row['KM_MES_MOD']:+,.0f} vs prom. {_mod_ier} ({ier_row['KM_MES_MOD']:,.0f})")
             df_vel_pat=(df_vel_filtrado[df_vel_filtrado['DOMINIO']==pat_sel] if not df_vel_filtrado.empty else pd.DataFrame())
             if not df_vel_pat.empty:
                 st.markdown(f'<div class="sec-title">🚨 Excesos de Velocidad >{LIMITE_VELOCIDAD} km/h — {pat_sel}</div>', unsafe_allow_html=True)
