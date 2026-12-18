@@ -1,6 +1,6 @@
 # ═══════════════════════════════════════════════════════════════════════════════
 #  EXPRESO DIEMAR — Dashboard de Monitoreo de Flota v4
-#  IER v9: planilla de conducción (ralentí, suavidad, anticipación, motor) + km por mes
+#  IER v9: planilla de conducción (ralentí, suavidad, anticipación, motor) + consumo y km de telemetría
 # ═══════════════════════════════════════════════════════════════════════════════
 import pandas as pd
 import streamlit as st
@@ -783,13 +783,17 @@ def asignar_modelo(dominio):
 # El SCORE GENERAL de la hoja no se usa: es el resumen de estas mismas notas
 # (en Stralis es el promedio exacto de las 5 letras) y se contaría dos veces.
 # Km (de la telemetría): más km por mes que el promedio del modelo = mejor.
+# Consumo (telemetría): L/100km del mes contra la mediana de su modelo en ese mismo mes.
 IER_COMPONENTES = [   # (clave, nombre, peso)
-    ('RALENTI',      'Ralentí',                       0.35),
-    ('KM',           'Km recorridos por mes',         0.20),
+    ('CONSUMO',      'Consumo L/100km',               0.25),
+    ('RALENTI',      'Ralentí',                       0.20),
     ('SUAVIDAD',     'Suavidad (acelerar y frenar)',  0.20),
     ('ANTICIPACION', 'Anticipación / inercia',        0.15),
     ('MOTOR',        'Uso del motor / marchas',       0.10),
+    ('KM',           'Km recorridos por mes',         0.10),
 ]
+IER_CONSUMO_NOTA_POR_PCT = 0.5      # 1 % menos consumo que su modelo = +0,5 de nota (5 = igual)
+IER_L100_PLAUSIBLE = (10.0, 80.0)   # meses con L/100km fuera de rango no se evalúan
 IER_NOTAS_HOJA = ['RALENTI', 'SUAVIDAD', 'ANTICIPACION', 'MOTOR']   # salen de la planilla
 IER_PESOS = {k: w for k, _, w in IER_COMPONENTES}
 IER_NOMBRES = {k: n for k, n, _ in IER_COMPONENTES}
@@ -808,11 +812,25 @@ def calcular_ier(df_manejo, df_km=None):
     # ── km por patente y mes: telemetría; si no hay, la distancia de la hoja ──
     m['KM'] = np.nan
     if df_km is not None and not df_km.empty and {'DOMINIO', 'FECHA', 'KM'} <= set(df_km.columns):
+        _agg_km = {'KM_TEL': ('KM', 'sum')}
+        if 'LITROS' in df_km.columns:
+            _agg_km['LITROS_TEL'] = ('LITROS', 'sum')
         km = (df_km.assign(MES=df_km['FECHA'].dt.to_period('M'))
-                   .groupby(['DOMINIO', 'MES'])['KM'].sum().rename('KM_TEL').reset_index())
+                   .groupby(['DOMINIO', 'MES']).agg(**_agg_km).reset_index())
         m = m.merge(km, on=['DOMINIO', 'MES'], how='left')
         m['KM'] = m['KM_TEL'].where(m['KM_TEL'] > 0)
     m['KM'] = m['KM'].fillna(m['KM_HOJA'].where(m['KM_HOJA'] > 0))
+    # ── consumo: L/100km del mes contra la mediana del modelo en ese mes ────
+    #    (el viento, el frío y la época afectan a todos los camiones por igual)
+    if 'LITROS_TEL' not in m.columns:
+        m['LITROS_TEL'] = np.nan
+    m['L100'] = (m['LITROS_TEL'] / m['KM_TEL'].where(m['KM_TEL'] > 0) * 100) if 'KM_TEL' in m.columns else np.nan
+    m['L100'] = m['L100'].where(m['L100'].between(*IER_L100_PLAUSIBLE))
+    m['L100_BASE'] = m.groupby(['MODELO', 'MES'])['L100'].transform('median')
+    _n_base = m.groupby(['MODELO', 'MES'])['L100'].transform('count')
+    m['L100_BASE'] = m['L100_BASE'].where(_n_base >= 2)
+    m['DESVIO_PCT'] = (m['L100'] / m['L100_BASE'] - 1) * 100
+    m['NOTA_CONSUMO'] = (5 - m['DESVIO_PCT'] * IER_CONSUMO_NOTA_POR_PCT).clip(0, 10)
     km_tipico = m['KM'].median()
     m['W'] = m['KM'].fillna(km_tipico if pd.notnull(km_tipico) else 1.0).clip(lower=1)
     # ── promedio de cada nota por patente, ponderado por km del mes ─────────
@@ -828,8 +846,16 @@ def calcular_ier(df_manejo, df_km=None):
              'MESES': int(g['MES'].nunique()),
              'SCORE_CONDUCCION': _prom_pond(g, 'SCORE_CONDUCCION'),
              'RALENTI_PCT': _prom_pond(g, 'RALENTI_PCT')}
-        for k in IER_NOTAS_HOJA:
+        for k in IER_NOTAS_HOJA + ['CONSUMO']:
             f['NOTA_' + k] = _prom_pond(g, 'NOTA_' + k)
+        _c = g['L100'].notna() & g['L100_BASE'].notna()
+        if _c.any():
+            _kmc = g.loc[_c, 'KM_TEL']
+            f['L100KM'] = float(g.loc[_c, 'LITROS_TEL'].sum() / _kmc.sum() * 100)
+            f['L100KM_ESP'] = float(np.average(g.loc[_c, 'L100_BASE'], weights=_kmc))
+            f['DESVIO_PCT'] = float(np.average(g.loc[_c, 'DESVIO_PCT'], weights=_kmc))
+        else:
+            f['L100KM'] = f['L100KM_ESP'] = f['DESVIO_PCT'] = np.nan
         letras = g['RALENTI_LETRA'].replace('', np.nan).dropna()
         f['RALENTI_LETRA'] = letras.mode().iloc[0] if len(letras) else ''
         filas.append(f)
@@ -1497,7 +1523,7 @@ if pg == "Dashboard Principal":
     st.markdown(f'<div class="sec-title">📊 Índice de Eficiencia Relativa (IER v9) — {anio_sel}</div>', unsafe_allow_html=True)
     _pond_txt = ' &nbsp;·&nbsp; '.join(f"<b>{w*100:.0f}%</b> {IER_NOMBRES[k]}" for k, w in IER_PESOS.items())
     st.markdown(f"""<div class="ier-info-box">
-    <b>¿Qué es el IER v9?</b> Se calcula <b>solo con la planilla de conducción</b> (hojas STRALIS_RAW, SWAY_RAW y SCANIA_RAW).
+    <b>¿Qué es el IER v9?</b> Se calcula con la <b>planilla de conducción</b> (hojas STRALIS_RAW, SWAY_RAW y SCANIA_RAW) más el <b>consumo y los km de la telemetría</b>.
     Cada camión se compara contra el promedio de <b>su mismo modelo</b>, porque cada marca mide distinto.<br>
     <b>Componentes</b> (nota de 0 a 10, más alto = mejor):&nbsp;{_pond_txt}<br>
     <b>Escala:</b> 100 = igual al promedio de su modelo. Cada punto de nota por encima del promedio suma {IER_PUNTOS_POR_NOTA} puntos de IER.<br>
@@ -1514,6 +1540,7 @@ if pg == "Dashboard Principal":
         <tr><td>Anticipación ({IER_PESOS['ANTICIPACION']*100:.0f}%)</td><td>INERCIA_NOTA</td><td>Inercia [index]</td><td>Anticipación (%)</td></tr>
         <tr><td>Suavidad ({IER_PESOS['SUAVIDAD']*100:.0f}%)</td><td>BRUSCOS_NOTA</td><td>Aceleración y Deceleración [index]</td><td>Uso de los frenos (%)</td></tr>
         <tr><td>Motor ({IER_PESOS['MOTOR']*100:.0f}%)</td><td>RPM_NOTA y ACELERADOR_NOTA</td><td>Uso del motor [index]</td><td>Selección de marcha y pendientes (%)</td></tr>
+        <tr><td>Consumo ({IER_PESOS['CONSUMO']*100:.0f}%)</td><td colspan="3">Telemetría: L/100km de cada mes contra la mediana de su modelo en ese mismo mes. Igual = 5 · cada 1% menos = +{IER_CONSUMO_NOTA_POR_PCT} · cada 1% más = −{IER_CONSUMO_NOTA_POR_PCT} (10% menos = 10, 10% más = 0)</td></tr>
         <tr><td>Km por mes ({IER_PESOS['KM']*100:.0f}%)</td><td colspan="3">Telemetría: km por mes del camión ÷ promedio del modelo × 5 (promedio = 5, el doble = 10)</td></tr>
         </table>
         • Letras: A = 10 · B = 7,5 · C = 5 · D = 2,5 · E = 0.<br>
@@ -1560,6 +1587,8 @@ if pg == "Dashboard Principal":
                     _n=row['NOTA_'+_k]; _nm=row['NOTA_'+_k+'_MOD']; _p=row['PTS_'+_k]
                     if pd.isnull(_n): _lin.append(f"{IER_NOMBRES[_k]}: sin dato"); continue
                     _extra=''
+                    if _k=='CONSUMO' and pd.notnull(row['L100KM']):
+                        _extra=f" ({row['L100KM']:.1f} vs esperado {row['L100KM_ESP']:.1f} L/100km, {row['DESVIO_PCT']:+.1f}%)"
                     if _k=='KM' and pd.notnull(row['KM_MES']):
                         _extra=f" ({row['KM_MES']:,.0f} km/mes)"
                     if _k=='RALENTI':
@@ -1584,10 +1613,10 @@ if pg == "Dashboard Principal":
         st.plotly_chart(fig_ier, use_container_width=True)
         st.caption('Verde = mejor que su modelo · Rojo = peor · Línea amarilla = base 100 · Hover para detalle completo')
         with st.expander('📋 Ver tabla detallada IER (todos los componentes)'):
-            _cols_t=['DOMINIO','MODELO','IER','CLASIFICACION','SCORE_CONDUCCION','RALENTI_PCT','RALENTI_LETRA']
+            _cols_t=['DOMINIO','MODELO','IER','CLASIFICACION','L100KM','L100KM_ESP','DESVIO_PCT','SCORE_CONDUCCION','RALENTI_PCT','RALENTI_LETRA']
             _ren={'DOMINIO':'Patente','MODELO':'Modelo','IER':'IER','CLASIFICACION':'Clasificación',
                   'SCORE_CONDUCCION':'Score general (hoja)','RALENTI_PCT':'% Ralentí (hoja)','RALENTI_LETRA':'Ralentí letra (hoja)',
-                  'KM':'KM','MESES':'Meses'}
+                  'KM':'KM','MESES':'Meses','L100KM':'L/100km real','L100KM_ESP':'L/100km esperado','DESVIO_PCT':'Desvío consumo %'}
             for _k in IER_PESOS:
                 _cols_t+=['NOTA_'+_k,'PTS_'+_k]
                 _ren['NOTA_'+_k]=f'Nota {IER_NOMBRES[_k]}'; _ren['PTS_'+_k]=f'Pts {IER_NOMBRES[_k]} ({IER_PESOS[_k]*100:.0f}%)'
@@ -2059,6 +2088,9 @@ elif pg == "Análisis por Patente":
                 with ia3:
                     st.markdown(f'<div style="font-size:.8rem;color:#94a3b8;font-weight:600;margin-bottom:6px;">Esta unidad vs. promedio {_mod_ier}</div>', unsafe_allow_html=True)
                     _sc=ier_row['SCORE_CONDUCCION']; _scm=ier_row['SCORE_MOD']
+                    if pd.notnull(ier_row['L100KM']):
+                        st.metric('⛽ L/100km real vs. esperado',f"{ier_row['L100KM']:.2f}",
+                                  f"{ier_row['DESVIO_PCT']:+.1f}% vs mediana {_mod_ier} del mismo mes ({ier_row['L100KM_ESP']:.2f})",delta_color='inverse')
                     if pd.notnull(_sc):
                         st.metric('🎯 Score general (hoja, no suma al IER)',f"{_sc:.2f}",f"{_sc-_scm:+.2f} vs prom. {_mod_ier} ({_scm:.2f})" if pd.notnull(_scm) else 'sin promedio')
                     if pd.notnull(ier_row['RALENTI_PCT']):
