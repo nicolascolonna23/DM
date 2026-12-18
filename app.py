@@ -594,6 +594,8 @@ def _sin_acentos(s):
     return ''.join(ch for ch in s if not unicodedata.combining(ch)).upper().strip()
 # Letras de las notas IVECO (Stralis): A = mejor, E = peor → nota de 0 a 10
 NOTA_LETRA = {'A': 10.0, 'B': 7.5, 'C': 5.0, 'D': 2.5, 'E': 0.0}
+IER_NOTAS_COMPUESTAS = ['ANTICIPACION', 'SUAVIDAD', 'MOTOR']   # pueden venir de varias columnas
+IER_MAX_SUB = 3
 # Ralentí en % → nota de 0 a 10: 10 % o menos = 10 · 25 % = 5 · 40 % o más = 0
 RALENTI_PCT_NOTA_10 = 10.0
 RALENTI_PCT_NOTA_0  = 40.0
@@ -663,19 +665,16 @@ def cargar_datos_manejo():
         out['NOTA_GENERAL'] = out['SCORE_CONDUCCION']
         out['RALENTI_PCT'] = np.nan; out['RALENTI_LETRA'] = ''; out['KM_HOJA'] = np.nan
         usadas = {'general': c_score}
-        def prom(*series):
-            series = [s for s in series if s is not None]
-            return pd.concat(series, axis=1).mean(axis=1) if series else np.nan
         c_ral_letra = col('RALENTI', 'NOTA')
         if c_ral_letra:   # ── Stralis: notas con letras
             out['RALENTI_LETRA'] = df[c_ral_letra].astype(str).str.strip().str.upper().str[:1]
             out['NOTA_RALENTI'] = _nota_letra(df[c_ral_letra])
             c_in, c_br = col('INERCIA', 'NOTA'), col('BRUSCOS', 'NOTA')
             c_rpm, c_ac = col('RPM', 'NOTA'), col('ACELERADOR', 'NOTA')
-            out['NOTA_ANTICIPACION'] = _nota_letra(df[c_in]) if c_in else np.nan
-            out['NOTA_SUAVIDAD'] = _nota_letra(df[c_br]) if c_br else np.nan
-            out['NOTA_MOTOR'] = prom(_nota_letra(df[c_rpm]) if c_rpm else None,
-                                     _nota_letra(df[c_ac]) if c_ac else None)
+            subs = {'ANTICIPACION': [_nota_letra(df[c_in]) if c_in else None],
+                    'SUAVIDAD': [_nota_letra(df[c_br]) if c_br else None],
+                    'MOTOR': [_nota_letra(df[c_rpm]) if c_rpm else None,
+                              _nota_letra(df[c_ac]) if c_ac else None]}
             usadas.update(ralenti=c_ral_letra, anticipacion=c_in, suavidad=c_br, motor=[c_rpm, c_ac])
         else:             # ── S-Way / Scania: porcentajes e índices de 0 a 100
             c_ral = col('RALENTI')
@@ -686,21 +685,25 @@ def cargar_datos_manejo():
             if col('DRIVER SUPPORT'):   # Scania
                 c_an = col('ANTICIPACION'); c_fr = col('USO DE LOS FRENOS')
                 c_mar = col('SELECCION DE MARCHA'); c_pen = col('PENDIENTES')
-                out['NOTA_ANTICIPACION'] = idx(c_an) if c_an else np.nan
-                out['NOTA_SUAVIDAD'] = idx(c_fr) if c_fr else np.nan
-                out['NOTA_MOTOR'] = prom(idx(c_mar), idx(c_pen))
+                subs = {'ANTICIPACION': [idx(c_an)], 'SUAVIDAD': [idx(c_fr)],
+                        'MOTOR': [idx(c_mar), idx(c_pen)]}
                 usadas.update(ralenti=c_ral, anticipacion=c_an, suavidad=c_fr, motor=[c_mar, c_pen])
             else:                       # S-Way
                 c_in = col('INERCIA', 'INDEX', empieza='INERCIA')
                 c_ac = col('INDEX', empieza='ACELERACION'); c_de = col('INDEX', empieza='DECELERACION')
-                c_mo = col('USO DEL MOTOR')
-                out['NOTA_ANTICIPACION'] = idx(c_in) if c_in else np.nan
-                out['NOTA_SUAVIDAD'] = prom(idx(c_ac), idx(c_de))
-                out['NOTA_MOTOR'] = idx(c_mo) if c_mo else np.nan
-                usadas.update(ralenti=c_ral, anticipacion=c_in, suavidad=[c_ac, c_de], motor=c_mo)
+                c_mo = col('USO DEL MOTOR'); c_fr = col('USO DE LOS FRENOS')
+                subs = {'ANTICIPACION': [idx(c_in)], 'SUAVIDAD': [idx(c_ac), idx(c_de), idx(c_fr)],
+                        'MOTOR': [idx(c_mo)]}
+                usadas.update(ralenti=c_ral, anticipacion=c_in, suavidad=[c_ac, c_de, c_fr], motor=c_mo)
             c_km = col('DISTANCIA')
             if c_km:
                 out['KM_HOJA'] = _num_texto(df[c_km])
+        # Cada componente puede venir de varias columnas (sub-notas). Se guardan por
+        # separado: en el IER solo se usan las que tienen todos los camiones del modelo.
+        for k, lst in subs.items():
+            for i in range(IER_MAX_SUB):
+                out[f'SUB_{k}_{i+1}'] = lst[i] if i < len(lst) and lst[i] is not None else np.nan
+            out['NOTA_' + k] = out[[f'SUB_{k}_{i+1}' for i in range(IER_MAX_SUB)]].mean(axis=1)
         out = out[out['MES'].notna() & (out['DOMINIO'].str.len() > 2)]
         d.update(err='OK', cols_usadas=usadas, filas_ok=len(out),
                  patentes=int(out['DOMINIO'].nunique()),
@@ -709,6 +712,7 @@ def cargar_datos_manejo():
         dfs.append(out)
     cols_out = ['DOMINIO', 'MES', 'MODELO', 'SCORE_CONDUCCION', 'NOTA_GENERAL', 'NOTA_RALENTI',
                 'NOTA_ANTICIPACION', 'NOTA_SUAVIDAD', 'NOTA_MOTOR', 'RALENTI_PCT', 'RALENTI_LETRA', 'KM_HOJA']
+    cols_out += [f'SUB_{k}_{i+1}' for k in IER_NOTAS_COMPUESTAS for i in range(IER_MAX_SUB)]
     if not dfs:
         return pd.DataFrame(columns=cols_out), diag
     out = pd.concat(dfs, ignore_index=True)
@@ -848,6 +852,10 @@ def calcular_ier(df_manejo, df_km=None):
              'RALENTI_PCT': _prom_pond(g, 'RALENTI_PCT')}
         for k in IER_NOTAS_HOJA + ['CONSUMO']:
             f['NOTA_' + k] = _prom_pond(g, 'NOTA_' + k)
+        for k in IER_NOTAS_COMPUESTAS:
+            for i in range(IER_MAX_SUB):
+                c = f'SUB_{k}_{i+1}'
+                f[c] = _prom_pond(g, c) if c in g.columns else np.nan
         _c = g['L100'].notna() & g['L100_BASE'].notna()
         if _c.any():
             _kmc = g.loc[_c, 'KM_TEL']
@@ -860,6 +868,21 @@ def calcular_ier(df_manejo, df_km=None):
         f['RALENTI_LETRA'] = letras.mode().iloc[0] if len(letras) else ''
         filas.append(f)
     agg = pd.DataFrame(filas)
+    # ── Corrección 1: en cada modelo, una nota compuesta usa solo las columnas
+    #    que tienen TODOS sus camiones (ej. Scania: AE423IW no trae "selección de
+    #    marcha", así que el motor de Scania se arma solo con "pendientes").
+    agg['SUBS_USADAS'] = ''
+    for k in IER_NOTAS_COMPUESTAS:
+        subs = [f'SUB_{k}_{i+1}' for i in range(IER_MAX_SUB)]
+        for mod, idx_m in agg.groupby('MODELO').groups.items():
+            bloque = agg.loc[idx_m, subs]
+            con_dato = bloque.notna().any(axis=1)
+            if not con_dato.any():
+                continue
+            completas = [c for c in subs if bloque.loc[con_dato, c].notna().all()]
+            if completas:
+                agg.loc[idx_m, 'NOTA_' + k] = bloque[completas].mean(axis=1)
+            agg.loc[idx_m, 'SUBS_USADAS'] = (agg.loc[idx_m, 'SUBS_USADAS'] + f"{k}:{len(completas)}/{int(bloque.notna().any().sum())} ")
     # Nota de km: 5 = igual al promedio de km por mes del modelo, 10 = el doble, 0 = nada.
     agg['KM_MES_MOD'] = agg.groupby('MODELO')['KM_MES'].transform('mean')
     agg['NOTA_KM'] = (5 * agg['KM_MES'] / agg['KM_MES_MOD'].where(agg['KM_MES_MOD'] > 0)).clip(0, 10)
@@ -869,7 +892,11 @@ def calcular_ier(df_manejo, df_km=None):
         agg[c + '_MOD'] = agg.groupby('MODELO')[c].transform('mean')
         n_mod = agg.groupby('MODELO')[c].transform('count')
         # con un solo camión en el modelo no hay contra quién comparar
-        agg['DIF_' + k] = (agg[c] - agg[c + '_MOD']).where(n_mod >= 2)
+        sd_mod = agg.groupby('MODELO')[c].transform(lambda x: x.std(ddof=0))
+        # Corrección 2: si la nota es igual para todos los camiones del modelo
+        # (ej. INERCIA de Stralis, siempre A) no diferencia a nadie → sin dato,
+        # y su peso se reparte entre los otros componentes de ese modelo.
+        agg['DIF_' + k] = (agg[c] - agg[c + '_MOD']).where((n_mod >= 2) & (sd_mod > 0.01))
     agg['RALENTI_PCT_MOD'] = agg.groupby('MODELO')['RALENTI_PCT'].transform('mean')
     agg['SCORE_MOD'] = agg.groupby('MODELO')['SCORE_CONDUCCION'].transform('mean')
     # ── IER: si falta una nota, su peso se reparte entre las demás ──────────
@@ -1538,7 +1565,7 @@ if pg == "Dashboard Principal":
         <tr style="color:#94a3b8;"><td><b>Componente</b></td><td><b>Stralis</b></td><td><b>S-Way</b></td><td><b>Scania</b></td></tr>
         <tr><td>Ralentí ({IER_PESOS['RALENTI']*100:.0f}%)</td><td>RALENTI_NOTA (letra)</td><td>Ralentí [%]</td><td>Ralentí (% del tiempo de motor)</td></tr>
         <tr><td>Anticipación ({IER_PESOS['ANTICIPACION']*100:.0f}%)</td><td>INERCIA_NOTA</td><td>Inercia [index]</td><td>Anticipación (%)</td></tr>
-        <tr><td>Suavidad ({IER_PESOS['SUAVIDAD']*100:.0f}%)</td><td>BRUSCOS_NOTA</td><td>Aceleración y Deceleración [index]</td><td>Uso de los frenos (%)</td></tr>
+        <tr><td>Suavidad ({IER_PESOS['SUAVIDAD']*100:.0f}%)</td><td>BRUSCOS_NOTA</td><td>Aceleración, Deceleración y Uso de los frenos [index]</td><td>Uso de los frenos (%)</td></tr>
         <tr><td>Motor ({IER_PESOS['MOTOR']*100:.0f}%)</td><td>RPM_NOTA y ACELERADOR_NOTA</td><td>Uso del motor [index]</td><td>Selección de marcha y pendientes (%)</td></tr>
         <tr><td>Consumo ({IER_PESOS['CONSUMO']*100:.0f}%)</td><td colspan="3">Telemetría: L/100km de cada mes contra la mediana de su modelo en ese mismo mes. Igual = 5 · cada 1% menos = +{IER_CONSUMO_NOTA_POR_PCT} · cada 1% más = −{IER_CONSUMO_NOTA_POR_PCT} (10% menos = 10, 10% más = 0)</td></tr>
         <tr><td>Km por mes ({IER_PESOS['KM']*100:.0f}%)</td><td colspan="3">Telemetría: km por mes del camión ÷ promedio del modelo × 5 (promedio = 5, el doble = 10)</td></tr>
@@ -1550,7 +1577,11 @@ if pg == "Dashboard Principal":
         <b>Paso 3 — Comparación con su modelo.</b> A cada nota se le resta el promedio de su modelo.
         Ejemplo: ralentí 7 contra un promedio de 5 → +2.<br><br>
         <b>Paso 4 — Resultado.</b> IER = 100 + suma de (peso × diferencia × {IER_PUNTOS_POR_NOTA}).
-        Si falta una nota (por ejemplo, la hoja no trae el dato), su peso se reparte entre las demás.<br><br>
+        Si falta una nota (por ejemplo, la hoja no trae el dato), su peso se reparte entre las demás.<br>
+        • Si un componente sale de varias columnas, en cada modelo se usan solo las que tienen <b>todos</b> sus camiones
+        (ej. Scania: un camión no trae "selección de marcha", así que el motor de Scania se arma solo con "pendientes").<br>
+        • Si una nota es <b>igual para todos</b> los camiones de un modelo (ej. INERCIA de Stralis, casi siempre A),
+        no diferencia a nadie: se toma como sin dato y su peso se reparte entre los otros componentes de ese modelo.<br><br>
         🟢 105 o más: Eficiente &nbsp;·&nbsp; 🟡 95–105: Normal &nbsp;·&nbsp; 🟠 85–95: Atención &nbsp;·&nbsp; 🔴 menos de 85: Crítico
         </div>""", unsafe_allow_html=True)
     if not df_ier.empty:
